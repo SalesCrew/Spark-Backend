@@ -141,6 +141,7 @@ kundenUsersRouter.get("/", async (_req, res, next) => {
 
 kundenUsersRouter.post("/", async (req: AuthedRequest, res, next) => {
   const startedAtNs = startActionTimer();
+  res.set("Cache-Control", "no-store");
   try {
     const parsed = createKundeUserSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -250,6 +251,23 @@ kundenUsersRouter.post("/", async (req: AuthedRequest, res, next) => {
     markErrorAsLogged(err);
     next(err);
   }
+});
+
+kundenUsersRouter.post("/:id/password", async (req: AuthedRequest, res, next) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    const id = z.string().uuid().safeParse(req.params.id);
+    const input = z.object({ newPassword: z.string().min(12).max(128) }).strict().safeParse(req.body);
+    if (!id.success || !input.success) { res.status(400).json({ error: "Bitte ein gültiges neues Passwort angeben." }); return; }
+    const [target] = await db.select({ id: users.id, supabaseAuthId: users.supabaseAuthId }).from(users)
+      .where(and(eq(users.id, id.data), eq(users.role, "kunde"), eq(users.isActive, true))).limit(1);
+    if (!target) { res.status(404).json({ error: "Aktiver Kundenzugang nicht gefunden." }); return; }
+    const { error } = await supabaseAdmin.auth.admin.updateUserById(target.supabaseAuthId, { password: input.data.newPassword });
+    if (error) { res.status(400).json({ error: "Das Passwort konnte nicht neu gesetzt werden. Bitte erneut versuchen." }); return; }
+    await db.insert(authAuditLogs).values({ actorUserId: req.authUser!.appUserId, targetUserId: target.id,
+      eventType: "password_updated", details: "scope=customer; source=customer_access" });
+    res.status(200).json({ ok: true });
+  } catch (error) { next(error); }
 });
 
 kundenUsersRouter.patch("/:id", async (req: AuthedRequest, res, next) => {
