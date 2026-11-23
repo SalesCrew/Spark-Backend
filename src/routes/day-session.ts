@@ -1242,48 +1242,56 @@ daySessionRouter.post("/start", async (req: AuthedRequest, res, next) => {
     const timezone = parsed.data.timezone ?? DEFAULT_TIMEZONE;
     const acceptedStartAt = resolveAcceptedStartAt(parsed.data.startedAt, now);
     const workDate = toYmdInTimezone(acceptedStartAt, timezone);
-    const existing = await loadTodaySession(gmUserId, acceptedStartAt, timezone);
-    if (existing) {
-      if (existing.status === "submitted") {
-        res.status(409).json({ error: "Der Arbeitstag wurde bereits abgeschlossen.", code: "day_already_submitted" });
+    // Another tab or local-start reconciliation may start the same day between
+    // SELECT and INSERT. Let both existing unique indexes arbitrate, then read
+    // the winning record without overwriting its time, mileage or status.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const existing = await loadTodaySession(gmUserId, acceptedStartAt, timezone);
+      if (existing) {
+        if (existing.status === "submitted") {
+          res.status(409).json({ error: "Der Arbeitstag wurde bereits abgeschlossen.", code: "day_already_submitted" });
+          return;
+        }
+        if (existing.status === "started" || existing.status === "ended") {
+          res.status(200).json({ session: serializeDaySession(existing) });
+          return;
+        }
+        const [restarted] = await db
+          .update(gmDaySessions)
+          .set({
+            status: "started",
+            dayStartedAt: existing.dayStartedAt ?? now,
+            updatedAt: now,
+          })
+          .where(and(eq(gmDaySessions.id, existing.id), eq(gmDaySessions.status, existing.status), eq(gmDaySessions.isDeleted, false)))
+          .returning();
+        if (!restarted) continue;
+        res.status(200).json({ session: serializeDaySession(restarted) });
         return;
       }
-      if (existing.status === "started" || existing.status === "ended") {
-        res.status(200).json({ session: serializeDaySession(existing) });
+
+      const openSession = await loadAnyOpenSessionForUser(gmUserId);
+      if (openSession) {
+        res.status(200).json({ session: serializeDaySession(openSession) });
         return;
       }
-      const [restarted] = await db
-        .update(gmDaySessions)
-        .set({
+
+      const [created] = await db
+        .insert(gmDaySessions)
+        .values({
+          gmUserId,
+          workDate,
+          timezone,
           status: "started",
-          dayStartedAt: existing.dayStartedAt ?? now,
-          updatedAt: now,
+          dayStartedAt: acceptedStartAt,
         })
-        .where(eq(gmDaySessions.id, existing.id))
+        .onConflictDoNothing()
         .returning();
-      if (!restarted) throw new Error("Arbeitstag konnte nicht gestartet werden.");
-      res.status(200).json({ session: serializeDaySession(restarted) });
+      if (!created) continue;
+      res.status(200).json({ session: serializeDaySession(created) });
       return;
     }
-
-    const openSession = await loadAnyOpenSessionForUser(gmUserId);
-    if (openSession) {
-      res.status(200).json({ session: serializeDaySession(openSession) });
-      return;
-    }
-
-    const [created] = await db
-      .insert(gmDaySessions)
-      .values({
-        gmUserId,
-        workDate,
-        timezone,
-        status: "started",
-        dayStartedAt: acceptedStartAt,
-      })
-      .returning();
-    if (!created) throw new Error("Arbeitstag konnte nicht gestartet werden.");
-    res.status(200).json({ session: serializeDaySession(created) });
+    res.status(503).json({ error: "Der Arbeitstag wurde gerade geändert. Bitte erneut versuchen.", code: "day_start_conflict" });
   } catch (error) {
     next(error);
   }
