@@ -9,6 +9,8 @@ import { requireKundeAdminPermission } from "../lib/kunde-access.js";
 import { aggregateHighVolumeLoad, logAction, logger, markErrorAsLogged, startActionTimer } from "../lib/logger.js";
 import { requireAuth, type AuthedRequest } from "../middleware/auth.js";
 import { db } from "../lib/db.js";
+import { marketLinkStore } from "../lib/market-management-links.js";
+import { createMarketManagementLinksRouter, marketManagementLinksErrorHandler } from "./market-management-links.js";
 import { toYmdInTimezone } from "../lib/day-session.js";
 import { selectEffectiveFlexCampaigns } from "../lib/flex-campaign-selection.js";
 import { isQuestionApplicableToMarketChain } from "../lib/question-chain-applicability.js";
@@ -2979,6 +2981,8 @@ adminMarketsRouter.use((req, res, next) => {
   next();
 });
 
+adminMarketsRouter.use("/consolidations", createMarketManagementLinksRouter(marketLinkStore(db)));
+
 adminMarketsRouter.post("/import/preview", async (req: AuthedRequest, res, next) => {
   try {
     const parsed = importMarketsSchema.safeParse(req.body);
@@ -4969,6 +4973,7 @@ adminMarketsRouter.patch("/:id", async (req: AuthedRequest, res, next) => {
       markErrorAsLogged(err);
       res.status(409).json({
         error: "Markt konnte nicht aktualisiert werden: Identitätsnummer bereits bei aktivem Markt vorhanden.",
+        code: "market_identity_conflict",
       });
       return;
     }
@@ -5417,5 +5422,7 @@ adminMarketsRouter.post("/normalize-regions", async (req: AuthedRequest, res, ne
     next(err);
   }
 });
+
+adminMarketsRouter.use(marketManagementLinksErrorHandler);
 
 export { adminMarketsRouter, marketsRouter };

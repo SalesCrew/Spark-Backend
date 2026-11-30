@@ -6,7 +6,10 @@ import { spezialfragenPeriodFixture } from './spezialfragen-period-fixture.js';
 import { isolatedModule } from './isolated-module.js';
 import * as classification from '../src/market-classification.shared.js';
 import * as identity from '../src/market-identity.shared.js';
+import {isRoleAllowedForEndpoint} from '../src/lib/admin-role.js';
 import * as billa from '../src/billa-gm-market-filter.shared.js';
+import * as linkService from '../src/lib/market-management-links.js';
+import * as linkRouter from '../src/routes/market-management-links.js';
 
 export async function marketClassificationFixture() {
   const fixture = await spezialfragenPeriodFixture();
@@ -30,13 +33,14 @@ export async function marketClassificationFixture() {
   }
   const router = await isolatedModule<typeof import('../src/routes/markets.js')>(source, {
     ...replacements,
+    '../lib/market-management-links.js': linkService, './market-management-links.js': linkRouter,
     '../lib/db.js': { db: db(fixture.database) }, '../lib/schema.js': fixture.schema,
     '../market-classification.shared.js': classification, '../market-identity.shared.js': identity,
     '../billa-gm-market-filter.shared.js': billa,
     '../lib/logger.js': { logger: { warn() {}, info() {}, error() {} }, logAction() {}, aggregateHighVolumeLoad() {}, markErrorAsLogged() {}, startActionTimer: () => 0 },
     '../middleware/auth.js': { requireAuth: (roles: string[]) => (req: express.Request, res: express.Response, next: express.NextFunction) => {
-      const role = req.get('authorization') === 'Bearer synthetic-gm-admin' ? 'admin' : req.get('authorization') === 'Bearer synthetic-gm' ? 'gm' : null;
-      if (!role) { res.sendStatus(401); return; } if (!roles.includes(role)) { res.sendStatus(403); return; }
+      const role = req.get('authorization') === 'Bearer synthetic-gm-admin' ? 'admin' : req.get('authorization') === 'Bearer synthetic-gm' ? 'gm' : req.get('authorization') === 'Bearer synthetic-market-kunde' ? 'kunde' : req.get('authorization') === 'Bearer synthetic-market-sm-admin' ? 'sm_admin' : null;
+      if (!role) { res.sendStatus(401); return; } if (!isRoleAllowedForEndpoint(role, roles as any)) { res.sendStatus(403); return; }
       Object.assign(req, { authUser: { role, appUserId: role === 'admin' ? fixture.ids.admin : fixture.ids.gm } }); next();
     } },
     '../lib/kunde-access.js': { requireKundeAdminPermission: (_req: express.Request, _res: express.Response, next: express.NextFunction) => next() },
@@ -44,5 +48,5 @@ export async function marketClassificationFixture() {
   const app = express(); app.use(express.json());
   app.use('/markets', router.marketsRouter); app.use('/admin/markets', router.adminMarketsRouter);
   app.use((error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => { res.status(500).json({ error: error.message }); });
-  return { ...fixture, app };
+  return { ...fixture, app, marketRoute: router };
 }

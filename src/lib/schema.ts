@@ -446,6 +446,33 @@ export const markets = pgTable(
   ],
 );
 
+// A management-only relationship. Original operational IDs and all business rows
+// stay unchanged; an ended relationship remains as audit evidence.
+export const marketManagementLinks = pgTable("market_management_links", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  universeMarketId: uuid("universe_market_id").notNull().references(() => markets.id, { onDelete: "restrict" }),
+  coolerMarketId: uuid("cooler_market_id").notNull().references(() => markets.id, { onDelete: "restrict" }),
+  displayNameSource: text("display_name_source").notNull(),
+  operationId: uuid("operation_id").notNull().unique(),
+  previewFingerprint: text("preview_fingerprint").notNull(),
+  originalMarketsSnapshot: jsonb("original_markets_snapshot").$type<Record<string, unknown>>().notNull(),
+  createdByUserId: uuid("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  revision: integer("revision").notNull().default(1),
+  endedAt: timestamp("ended_at", { withTimezone: true }),
+  endedByUserId: uuid("ended_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  endReason: text("end_reason"),
+}, table => [
+  check("market_management_links_display_name_source_check", sql`${table.displayNameSource} in ('universum','kuehler')`),
+  check("market_management_links_revision_check", sql`${table.revision} > 0`),
+  check("market_management_links_end_revision", sql`(${table.endedAt} is null and ${table.revision} = 1 and ${table.endedByUserId} is null and ${table.endReason} is null) or (${table.endedAt} is not null and ${table.revision} = 2)`),
+  index("market_management_links_universe_history_idx").on(table.universeMarketId, table.createdAt),
+  index("market_management_links_cooler_history_idx").on(table.coolerMarketId, table.createdAt),
+  check("market_management_links_distinct_members", sql`${table.universeMarketId} <> ${table.coolerMarketId}`),
+  uniqueIndex("market_management_links_universe_active_unique").on(table.universeMarketId).where(sql`${table.endedAt} is null`),
+  uniqueIndex("market_management_links_cooler_active_unique").on(table.coolerMarketId).where(sql`${table.endedAt} is null`),
+]);
+
 // Shelf Merchandising markets are a separate operational domain from GM markets.
 // A shared internal business ID may be used for reconciliation, but rows and
 // lifecycle state must never be shared with the GM `markets` table.
