@@ -274,6 +274,14 @@ test("management links: actual migration + authenticated routes preserve all ori
       const r = await post(`/${link.id}/end`, { revision: 1 });
       assert.equal(r.status, 200, JSON.stringify(r.body));
       assert.equal((await get()).body.links.length, 0);
+      for (const id of pair) {
+        const history = await get(`/history?marketId=${id}`);
+        assert.equal(history.status, 200, JSON.stringify(history.body));
+        assert.ok(history.body.visits.length > 0);
+        assert.ok(
+          history.body.visits.every((visit: any) => visit.marketId === id),
+        );
+      }
       assert.equal(
         (await get(`/history?marketId=${f.universe}&linkId=${link.id}`)).status,
         409,
