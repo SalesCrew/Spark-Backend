@@ -213,8 +213,12 @@ export async function listSMDurcharbeitTargets(executor: SMDurcharbeitExecutor, 
     .where(and(...filters)).orderBy(asc(campaigns.name),asc(targets.id)).limit(10001);
   if (rows.length > 10000) return fail("smdurcharbeit_list_too_large","Bitte die Liste auf eine Kampagne eingrenzen.",400);
   const ids = rows.map(r=>r.target.id);
-  const saved = ids.length ? await executor.execute<{targetId:string; draftVisitId:string|null; latestVisitId:string|null; latestSubmissionId:string|null; latestVisitSmUserId:string|null; completedAt:string|null; visitCount:number}>(sql`
-    select smdurcharbeit_target_id as "targetId",
+  // Completion belongs to the stable campaign membership. Execution state stays month-local:
+  // never install a prior month's submission as latest/basis on another monthly target.
+  const memberIds = [...new Set(rows.map(r => r.member.id))];
+  const saved = ids.length ? await executor.execute<{targetId:string; draftVisitId:string|null; latestVisitId:string|null; latestSubmissionId:string|null; latestVisitSmUserId:string|null; completedAt:string|null; visitCount:number|null;
+    campaignCompletion:{targetId:string;visitId:string;submissionId:string;smUserId:string;month:string;submittedAt:string}|null}>(sql`
+    with monthly as (select smdurcharbeit_target_id as "targetId",
       (array_agg(smdurcharbeit_visit_id order by v.basis_revision desc,s.created_at desc,s.id desc) filter (where status='draft'))[1] as "draftVisitId",
       (array_agg(smdurcharbeit_visit_id order by v.basis_revision desc,submitted_at desc,s.id desc) filter (where status='submitted'))[1] as "latestVisitId",
       (array_agg(s.id order by v.basis_revision desc,submitted_at desc,s.id desc) filter (where status='submitted'))[1] as "latestSubmissionId",
@@ -223,14 +227,34 @@ export async function listSMDurcharbeitTargets(executor: SMDurcharbeitExecutor, 
       (count(*) filter (where status='submitted'))::int as "visitCount"
     from sm_questionnaire_submissions s join sm_smdurcharbeit_visits v on v.id=s.smdurcharbeit_visit_id
     where ${inArray(sql`s.smdurcharbeit_target_id`,ids)} and not s.is_deleted and s.is_current and s.status in ('draft','submitted')
-    group by smdurcharbeit_target_id`) : [];
+    group by smdurcharbeit_target_id), completion as (
+      select distinct on (source.campaign_market_id) source.campaign_market_id,
+        jsonb_build_object('targetId',source.id,'visitId',v.id,'submissionId',s.id,
+          'smUserId',s.sm_user_id,'month',p.month,'submittedAt',s.submitted_at) as proof
+      from sm_smdurcharbeit_month_targets source
+      join sm_smdurcharbeit_campaign_markets m on m.id=source.campaign_market_id and m.campaign_id=source.campaign_id
+      join sm_smdurcharbeit_campaign_periods p on p.id=source.period_id and p.campaign_id=source.campaign_id
+      join sm_questionnaire_submissions s on s.smdurcharbeit_target_id=source.id and s.sm_market_id=m.sm_market_id
+      join sm_smdurcharbeit_visits v on v.id=s.smdurcharbeit_visit_id and v.target_id=source.id and v.sm_user_id=s.sm_user_id
+      join sm_smdurcharbeit_assignment_revisions o on o.id=v.owner_revision_id and o.campaign_market_id=m.id and o.sm_user_id=v.sm_user_id
+      where ${inArray(sql`source.campaign_market_id`,memberIds)}
+        and p.month<=${month}::date and s.submitted_at<((${month}::date+interval '1 month') at time zone 'Europe/Vienna')
+        and s.status='submitted' and s.is_current and not s.is_deleted
+      order by source.campaign_market_id,s.submitted_at,s.id
+    )
+    select t.id as "targetId",monthly."draftVisitId",monthly."latestVisitId",monthly."latestSubmissionId",
+      monthly."latestVisitSmUserId",monthly."completedAt",monthly."visitCount",completion.proof as "campaignCompletion"
+    from sm_smdurcharbeit_month_targets t left join monthly on monthly."targetId"=t.id
+      left join completion on completion.campaign_market_id=t.campaign_market_id
+    where ${inArray(sql`t.id`,ids)}`) : [];
   const grouped = new Map(saved.map(row => [row.targetId, row]));
   const today = SMDurcharbeitToday();
   return rows.map(r=>{
     const history = grouped.get(r.target.id);
     const available = r.campaign.status==="published" && month===SMDurcharbeitMonth(today) && today>=r.campaign.startDate && today<=r.campaign.endDate && r.target.eligibility==="required"
       && r.marketAvailable && Boolean(r.user?.isActive) && !r.user?.deletedAt && r.user?.role==="sm";
-    return {id:r.target.id,revision:r.target.revision,campaignId:r.campaign.id,campaignName:r.campaign.name,campaignStatus:r.campaign.status,startDate:r.campaign.startDate,endDate:r.campaign.endDate,month,market:r.target.marketSnapshot,SMDurcharbeitSmOverride:r.SMDurcharbeitSmOverride,smUserId:r.effectiveSmUserId,smName:r.user ? `${r.user.firstName ?? ""} ${r.user.lastName ?? ""}`.trim() : "Keine SM-ID hinterlegt",eligibility:r.target.eligibility,waiverReason:r.target.waiverReason,completed:Boolean(history?.latestSubmissionId),available,draftVisitId:history?.draftVisitId??null,latestVisitId:history?.latestVisitId??null,latestVisitSmUserId:history?.latestVisitSmUserId??null,latestSubmissionId:history?.latestSubmissionId??null,completedAt:history?.completedAt ? new Date(history.completedAt).toISOString() : null,visitCount:history?.visitCount??0};
+    const completion = history?.campaignCompletion ?? null;
+    return {id:r.target.id,revision:r.target.revision,campaignId:r.campaign.id,campaignName:r.campaign.name,campaignStatus:r.campaign.status,startDate:r.campaign.startDate,endDate:r.campaign.endDate,month,market:r.target.marketSnapshot,SMDurcharbeitSmOverride:r.SMDurcharbeitSmOverride,smUserId:r.effectiveSmUserId,smName:r.user ? `${r.user.firstName ?? ""} ${r.user.lastName ?? ""}`.trim() : "Keine SM-ID hinterlegt",eligibility:r.target.eligibility,waiverReason:r.target.waiverReason,completed:Boolean(completion),completedThisMonth:Boolean(history?.latestSubmissionId),campaignCompletion:completion,available,draftVisitId:history?.draftVisitId??null,latestVisitId:history?.latestVisitId??null,latestVisitSmUserId:history?.latestVisitSmUserId??null,latestSubmissionId:history?.latestSubmissionId??null,completedAt:history?.completedAt ? new Date(history.completedAt).toISOString() : null,visitCount:history?.visitCount??0};
   });
 }
 export async function reconcileSMDurcharbeitTarget(tx:SMDurcharbeitTx,targetId:string,actorId:string,action:string) {

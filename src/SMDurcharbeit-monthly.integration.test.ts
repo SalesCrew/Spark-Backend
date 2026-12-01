@@ -172,7 +172,7 @@ test("monthly SMDurcharbeit uses actual routes, immutable physical visits and is
       await sm("post", `${visitPath(lateDraft)}/photos/presign`).send({ answerId: photoAnswer!.id, extension: "jpg" }).expect(409);
       await submit(lateDraft, 10, "2026-10-31").expect(409);
       const november = (await sm("get", `${targetPath}?month=2026-11-01`).expect(200)).body.targets[0];
-      assert.equal(november.completed, false); assert.notEqual(november.id, october.id);
+      assert.equal(november.completed, true); assert.equal(november.completedThisMonth, false); assert.notEqual(november.id, october.id);
       const start = (await sm("post", `${targetPath}/${november.id}/start`).send({ expectedRevision: november.revision, followUp: false, mode: "manual", clientSubmissionToken: randomUUID() }).expect(201)).body;
       const payload = (await sm("get", visitPath(start.visitId)).expect(200)).body;
       assert.ok(Object.values(payload.answers).every(value => value === null));

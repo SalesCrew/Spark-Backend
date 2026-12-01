@@ -67,7 +67,7 @@ test("monthly report counts latest required market answers once and every physic
     await request(f.app).get(`${base}/results`).auth("synthetic-sm", { type: "bearer" }).expect(403);
     assert.deepEqual(await Promise.all([f.schema.smQuestionnaireSubmissions, f.schema.smQuestionAnswers, f.schema.smSMDurcharbeitTargets, f.schema.smSMDurcharbeitTimeRevisions, f.schema.smSMDurcharbeitEvents].map(table => f.database.select().from(table as any))), frozen, "Report GETs leave every original graph unchanged");
     const november = (await admin("get", `${base}/results?month=2026-11-01`).expect(200)).body;
-    assert.equal(november.summary.completed, 0); assert.equal(november.summary.physicalVisits, 0); assert.deepEqual(november.questionResults, []);
+    assert.equal(november.summary.completed, 2, "Campaign coverage carries forward without inventing monthly visits"); assert.equal(november.summary.physicalVisits, 0); assert.deepEqual(november.questionResults, []);
     const third = (await targets()).body.targets.find((target: any) => target.market.id === markets[2]);
     await admin("patch", `/admin/sm-smdurcharbeit-campaigns/targets/${third.id}`).send({ expectedRevision: third.revision, scope: "month", reason: "Synthetic waiver", eligibility: "waived" }).expect(200);
     const waived = await read(); assert.equal(waived.summary.required, 2); assert.equal(waived.summary.waived, 1); assert.equal(waived.summary.coveragePercentage, 100); assert.equal(waived.summary.physicalVisits, 3);
