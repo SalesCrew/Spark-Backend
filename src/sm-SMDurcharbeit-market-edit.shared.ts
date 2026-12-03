@@ -4,7 +4,7 @@ import { smSMDurcharbeitCampaigns as campaigns, smSMDurcharbeitCampaignMarkets a
   smSMDurcharbeitPeriods as periods, smSMDurcharbeitTargets as targets, smSMDurcharbeitOwnerRevisions as owners,
   smQuestionnaireSubmissions as submissions, smSMDurcharbeitMarkets as registry, smMarkets, users,
   smSMDurcharbeitEvents as events } from "./lib/schema.js";
-import { SMDurcharbeitCampaignError, SMDurcharbeitMonth, SMDurcharbeitToday,
+import { SMDurcharbeitCampaignError, SMDurcharbeitMarketDefault, SMDurcharbeitMonth, SMDurcharbeitToday,
   type SMDurcharbeitExecutor, type SMDurcharbeitTx } from "./sm-SMDurcharbeit-campaign.shared.js";
 
 export type SMDurcharbeitMarketEdit = {
@@ -42,6 +42,9 @@ async function planSMDurcharbeitMarketEdit(executor: SMDurcharbeitExecutor, camp
   if (new Set([...memberByMarket.keys(), ...desired.keys()]).size > 5000) return fail("smdurcharbeit_roster_invalid", "Eine Kampagne darf höchstens 5000 unterschiedliche Märkte enthalten.", 400);
   const sourceByMarket = new Map(catalog.map(row => [row.market.id, row]));
   const activePeople = new Set(people.map(row => row.id));
+  // Imported tour campaigns keep their own SM per market: an added market takes the SM chosen in the editor
+  // (else the registry) and pins it as this campaign's default. Registry campaigns behave as before.
+  const imported = campaign.rosterSource === "import";
   for (const marketId of desired.keys()) if (!sourceByMarket.has(marketId)) return fail("smdurcharbeit_roster_market_unavailable", "Ein ausgewählter Markt gehört nicht zum Durcharbeit-Marktbestand.");
   const history = existing.length ? await executor.select({ targetId: submissions.SMDurcharbeitTargetId, id: submissions.id, status: submissions.status })
     .from(submissions).innerJoin(targets, eq(targets.id, submissions.SMDurcharbeitTargetId)).where(and(eq(submissions.isCurrent, true), eq(submissions.isDeleted, false),
@@ -63,7 +66,8 @@ async function planSMDurcharbeitMarketEdit(executor: SMDurcharbeitExecutor, camp
     }
     if (eligibility === "required") {
       const source = sourceByMarket.get(member.smMarketId)!;
-      if (!source.market.isActive || source.market.isDeleted || !source.source.SMDurcharbeitSmUserId || !activePeople.has(source.source.SMDurcharbeitSmUserId)) return fail("smdurcharbeit_roster_market_unavailable", "Für die Aufnahme braucht jeder Markt eine gültige SM-ID im Durcharbeit-Marktbestand.");
+      const fallback = SMDurcharbeitMarketDefault(member, source.source).smUserId;
+      if (!source.market.isActive || source.market.isDeleted || !fallback || !activePeople.has(fallback)) return fail("smdurcharbeit_roster_market_unavailable", "Für die Aufnahme braucht jeder Markt eine gültige SM-ID im Durcharbeit-Marktbestand.");
     }
     updates.push({ id: target.id, revision: target.revision, month: periodById.get(target.periodId)!.month, marketId: member.smMarketId, eligibility, before: target.eligibility });
   }
@@ -72,9 +76,14 @@ async function planSMDurcharbeitMarketEdit(executor: SMDurcharbeitExecutor, camp
     const member = memberByMarket.get(marketId);
     if (member && targetByPeriodMarket.has(`${period.id}:${member.id}`)) continue;
     const { market, source } = sourceByMarket.get(marketId)!;
-    const smUserId = source.SMDurcharbeitSmUserId;
-    if (!market.isActive || market.isDeleted || !smUserId || !activePeople.has(smUserId)) return fail("smdurcharbeit_roster_unassigned", "Ein neuer Markt hat keine gültige SM-ID im Durcharbeit-Marktbestand. Bitte dort die Verplanung prüfen.");
-    additions.push({ periodId: period.id, month: period.month, marketId, smUserId, sourcePerson: source.SMDurcharbeitVerplanung,
+    const requested = imported && !member ? desired.get(marketId)?.smUserId : undefined;
+    const fallback = member ? SMDurcharbeitMarketDefault(member, source)
+      : { smUserId: requested ?? source.SMDurcharbeitSmUserId, sourcePerson: requested && requested !== source.SMDurcharbeitSmUserId ? null : source.SMDurcharbeitVerplanung };
+    const smUserId = fallback.smUserId;
+    if (!market.isActive || market.isDeleted || !smUserId || !activePeople.has(smUserId)) return fail("smdurcharbeit_roster_unassigned", imported
+      ? "Ein neuer Markt hat keinen aktiven Shelf Merchandiser. Bitte einen SM auswählen."
+      : "Ein neuer Markt hat keine gültige SM-ID im Durcharbeit-Marktbestand. Bitte dort die Verplanung prüfen.");
+    additions.push({ periodId: period.id, month: period.month, marketId, smUserId, sourcePerson: fallback.sourcePerson,
       marketSnapshot: { id: market.id, name: market.name, chain: market.chain, address: market.address, postalCode: market.postalCode, city: market.city, region: market.region, internalId: market.internalMarketId ?? market.id } });
   }
   const newMarketIds = [...new Set(additions.map(row => row.marketId))];
@@ -97,7 +106,7 @@ async function planSMDurcharbeitMarketEdit(executor: SMDurcharbeitExecutor, camp
       excluded: rows.filter(row => row.target.eligibility === "waived").length + excluded - included, added, included, removed: excluded,
       protected: protectedRows.filter(row => row.month === period.month).length };
   });
-  return { campaign, memberByMarket, updates, additions, preview: { previewToken, months: summary, protected: protectedRows,
+  return { campaign, imported, memberByMarket, updates, additions, preview: { previewToken, months: summary, protected: protectedRows,
     changedTargets: updates.length + additions.length, overlapping: overlapping.length, legacy: legacy.length } };
 }
 
@@ -114,8 +123,11 @@ export async function applySMDurcharbeitMarketEdit(tx: SMDurcharbeitTx, campaign
   if (plan.preview.previewToken !== previewToken) return fail("smdurcharbeit_market_preview_stale", "Der Monatsstand wurde geändert. Bitte die Vorschau erneut prüfen.");
   if ((plan.preview.overlapping || plan.preview.legacy) && !confirmOverlap) return fail("smdurcharbeit_roster_overlap", "Bitte die Überschneidungen vor dem Speichern bestätigen.");
   if (!plan.preview.changedTargets) return { ...plan.preview, updated: false };
+  const additionByMarket = new Map(plan.additions.map(row => [row.marketId, row]));
   const newMembers = [...new Set(plan.additions.map(row => row.marketId))].filter(id => !plan.memberByMarket.has(id))
-    .map(smMarketId => ({ id: randomUUID(), campaignId, smMarketId }));
+    .map(smMarketId => ({ id: randomUUID(), campaignId, smMarketId,
+      defaultSmUserId: plan.imported ? additionByMarket.get(smMarketId)!.smUserId : null,
+      defaultSourcePerson: plan.imported ? additionByMarket.get(smMarketId)!.sourcePerson : null }));
   for (const batch of chunks(newMembers)) await tx.insert(members).values(batch);
   for (const member of newMembers) plan.memberByMarket.set(member.smMarketId, { ...member, createdAt: new Date() });
   const ownerRows = plan.additions.map(row => ({ id: randomUUID(), campaignMarketId: plan.memberByMarket.get(row.marketId)!.id, month: row.month,

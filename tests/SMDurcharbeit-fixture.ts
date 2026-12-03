@@ -61,6 +61,7 @@ export async function createSMDurcharbeitFixture(options: { photoStorage?: { fro
   await pg.exec(await readFile(new URL("../supabase/migrations/20261009133000_SMDurcharbeit_context_integrity.sql", import.meta.url), "utf8"));
   await options.beforeSMDurcharbeitMarketSmUserMigration?.(pg);
   await pg.exec(await readFile(new URL("../supabase/migrations/20261009160312_SMDurcharbeit_market_sm_user_id.sql", import.meta.url), "utf8"));
+  await pg.exec(await readFile(new URL("../supabase/migrations/20261203160000_SMDurcharbeit_campaign_import_roster.sql", import.meta.url), "utf8"));
   await pg.exec(`create table kunde_users(user_id uuid primary key references users(id) on delete cascade, page_permissions jsonb not null default '{}'::jsonb, created_by_user_id uuid, created_at timestamptz default now(), updated_at timestamptz default now(), is_deleted boolean default false, deleted_at timestamptz);
     alter table users alter column id set default gen_random_uuid();
     alter table users alter column created_at set default now();

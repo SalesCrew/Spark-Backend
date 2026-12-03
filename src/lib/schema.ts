@@ -3827,7 +3827,9 @@ export const smSMDurcharbeitCampaigns = pgTable("sm_smdurcharbeit_campaigns", {
   status: text("status").$type<"draft" | "published" | "paused" | "archived">().notNull().default("draft"),
   startDate: date("start_date").notNull(), endDate: date("end_date").notNull(),
   questionnaireVersionId: uuid("questionnaire_version_id").notNull().references(() => smQuestionnaireVersions.id, { onDelete: "restrict" }),
-  rosterDraft: jsonb("roster_draft").$type<Array<{ smMarketId: string; smUserId: string | null }>>().notNull().default([]),
+  rosterDraft: jsonb("roster_draft").$type<Array<{ smMarketId: string; smUserId: string | null; sourcePerson?: string | null }>>().notNull().default([]),
+  /** registry: SMs follow the Durcharbeit market registry. import: SMs come from this campaign's imported tour list. */
+  rosterSource: text("roster_source").$type<"registry" | "import">().notNull().default("registry"),
   revision: integer("revision").notNull().default(1),
   createdByUserId: uuid("created_by_user_id").notNull().references(() => users.id, { onDelete: "restrict" }),
   updatedByUserId: uuid("updated_by_user_id").notNull().references(() => users.id, { onDelete: "restrict" }),
@@ -3836,6 +3838,9 @@ export const smSMDurcharbeitCampaigns = pgTable("sm_smdurcharbeit_campaigns", {
 export const smSMDurcharbeitCampaignMarkets = pgTable("sm_smdurcharbeit_campaign_markets", {
   id: uuid("id").defaultRandom().primaryKey(), campaignId: uuid("campaign_id").notNull().references(() => smSMDurcharbeitCampaigns.id, { onDelete: "restrict" }),
   smMarketId: uuid("sm_market_id").notNull().references(() => smSMDurcharbeitMarkets.smMarketId, { onDelete: "restrict" }),
+  /** Campaign-scoped default SM from an imported tour list; NULL keeps following the registry. */
+  defaultSmUserId: uuid("default_sm_user_id").references(() => users.id, { onDelete: "restrict" }),
+  defaultSourcePerson: text("default_source_person"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 }, t => [uniqueIndex("sm_smdurcharbeit_membership_unique").on(t.campaignId,t.smMarketId), uniqueIndex("sm_smdurcharbeit_membership_campaign_unique").on(t.id,t.campaignId), index("sm_smdurcharbeit_membership_market_idx").on(t.smMarketId)]);
 export const smSMDurcharbeitPeriods = pgTable("sm_smdurcharbeit_campaign_periods", {

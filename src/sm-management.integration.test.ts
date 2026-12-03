@@ -49,6 +49,7 @@ test("SM management: real SM schema, immutable history and atomic corrections", 
     await pg.exec(await readFile(new URL("../supabase/migrations/20261008125753_SMDurcharbeit_market_import.sql", import.meta.url), "utf8"));
     await pg.exec(await readFile(new URL("../supabase/migrations/20261009100850_SMDurcharbeit_monthly_campaigns.sql", import.meta.url), "utf8"));
     await pg.exec(await readFile(new URL("../supabase/migrations/20261009160312_SMDurcharbeit_market_sm_user_id.sql", import.meta.url), "utf8"));
+    await pg.exec(await readFile(new URL("../supabase/migrations/20261203160000_SMDurcharbeit_campaign_import_roster.sql", import.meta.url), "utf8"));
     await pg.query("insert into users(id,first_name,last_name,role) values ($1,'Local','Admin','sm_admin'),($2,'Local','SM','sm')", [admin, employee]);
     await pg.query("insert into sm_markets(id,name,chain,address,postal_code,city,region) values ($1,'Local Billa','Billa','Testgasse 1','1010','Wien','Ost')", [market]);
     const [template] = await database.insert(schema.smQuestionnaireTemplates).values({ stableCode: "local-template" }).returning();

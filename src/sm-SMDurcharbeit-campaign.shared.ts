@@ -61,7 +61,11 @@ export function SMDurcharbeitHasSmOverride() {
     and ${events.action} = 'SMDurcharbeit_owner_override'
     and ${events.afterState}->>'ownerRevisionId' = ${targets.ownerRevisionId}::text)`;
 }
-/** Open obligations follow the registry unless explicitly overridden for this month. Reads never rewrite history. */
+/**
+ * Open obligations follow the campaign's own imported default SM, otherwise the registry, unless explicitly
+ * overridden for this month. Registry campaigns have no membership default, so they behave exactly as before.
+ * Reads never rewrite history.
+ */
 export function SMDurcharbeitEffectiveOwner() {
   const today = SMDurcharbeitToday();
   return sql<string | null>`case when ${periods.month} >= ${SMDurcharbeitMonth(today)}::date
@@ -69,13 +73,29 @@ export function SMDurcharbeitEffectiveOwner() {
     and ${targets.latestSubmissionId} is null
     and not ${SMDurcharbeitHasSmOverride()}
     and not exists (select 1 from ${visits} where ${visits.targetId} = ${targets.id})
-    then ${smSMDurcharbeitMarkets.SMDurcharbeitSmUserId} else ${owners.smUserId} end`;
+    then coalesce((select campaign_default.default_sm_user_id from public.sm_smdurcharbeit_campaign_markets campaign_default
+      where campaign_default.id = ${targets.campaignMarketId}), ${smSMDurcharbeitMarkets.SMDurcharbeitSmUserId}) else ${owners.smUserId} end`;
 }
-export async function resolveSMDurcharbeitRoster(executor: SMDurcharbeitExecutor, selection: Array<{ smMarketId: string }>) {
+/** The SM an untouched open month falls back to: the campaign's imported default, else the registry. */
+export function SMDurcharbeitMarketDefault(membership: { defaultSmUserId?: string | null; defaultSourcePerson?: string | null } | null | undefined,
+  source: { SMDurcharbeitSmUserId: string | null; SMDurcharbeitVerplanung?: string | null } | null | undefined) {
+  if (membership?.defaultSmUserId) return { smUserId: membership.defaultSmUserId, sourcePerson: membership.defaultSourcePerson ?? null, imported: true };
+  return { smUserId: source?.SMDurcharbeitSmUserId ?? null, sourcePerson: source?.SMDurcharbeitVerplanung ?? null, imported: false };
+}
+export type SMDurcharbeitRosterSource = "registry" | "import";
+export type SMDurcharbeitRosterRow = { smMarketId: string; smUserId?: string | null | undefined; sourcePerson?: string | null | undefined };
+export async function resolveSMDurcharbeitRoster(executor: SMDurcharbeitExecutor, selection: SMDurcharbeitRosterRow[], rosterSource: SMDurcharbeitRosterSource = "registry") {
   const rows = selection.length ? await executor.select({ marketId: smSMDurcharbeitMarkets.smMarketId, smUserId: smSMDurcharbeitMarkets.SMDurcharbeitSmUserId })
     .from(smSMDurcharbeitMarkets).where(inArray(smSMDurcharbeitMarkets.smMarketId, selection.map(row => row.smMarketId))) : [];
   const byMarket = new Map(rows.map(row => [row.marketId, row.smUserId]));
-  return selection.map(row => ({ smMarketId: row.smMarketId, smUserId: byMarket.get(row.smMarketId) ?? null }));
+  if (rosterSource === "registry") return selection.map(row => ({ smMarketId: row.smMarketId, smUserId: byMarket.get(row.smMarketId) ?? null }));
+  // An imported tour list brings its own SM per market. The registry is only the market catalog and stays unchanged.
+  if (selection.some(row => !byMarket.has(row.smMarketId))) return fail("smdurcharbeit_roster_market_unavailable", "Ein importierter Markt gehört nicht zum Durcharbeit-Marktbestand.", 400);
+  const peopleIds = [...new Set(selection.flatMap(row => row.smUserId ? [row.smUserId] : []))];
+  const active = new Set(peopleIds.length ? (await executor.select({ id: users.id }).from(users)
+    .where(and(inArray(users.id, peopleIds), eq(users.role, "sm"), eq(users.isActive, true), isNull(users.deletedAt)))).map(row => row.id) : []);
+  if (selection.some(row => !row.smUserId || !active.has(row.smUserId))) return fail("smdurcharbeit_roster_unassigned", "Jeder importierte Markt braucht einen aktiven Shelf Merchandiser.", 400);
+  return selection.map(row => ({ smMarketId: row.smMarketId, smUserId: row.smUserId!, sourcePerson: row.sourcePerson?.trim() || null }));
 }
 export async function loadSMDurcharbeitTarget(executor: SMDurcharbeitExecutor, targetId: string) {
   const [row] = await executor.select({ target: targets, campaign: campaigns, period: periods, membership: memberships, owner: owners, market: smMarkets,
@@ -92,8 +112,9 @@ export type SMDurcharbeitTargetContext = Awaited<ReturnType<typeof loadSMDurchar
 export async function pinSMDurcharbeitVisitOwner(tx: SMDurcharbeitTx, context: SMDurcharbeitTargetContext, smUserId: string) {
   if (context.owner.smUserId === smUserId) return context;
   if (context.effectiveSmUserId !== smUserId) return fail("smdurcharbeit_target_forbidden", "Die Marktzuordnung wurde geändert.", 403);
+  const fallback = SMDurcharbeitMarketDefault(context.membership, context.source);
   const [owner] = await tx.insert(owners).values({ campaignMarketId: context.membership.id, month: context.period.month, smUserId,
-    sourcePerson: context.source?.SMDurcharbeitVerplanung, reason: "SM-ID aus Durcharbeit-Marktbestand übernommen", actorUserId: smUserId }).returning();
+    sourcePerson: fallback.sourcePerson, reason: fallback.imported ? "SM-ID aus Kampagnenimport übernommen" : "SM-ID aus Durcharbeit-Marktbestand übernommen", actorUserId: smUserId }).returning();
   await tx.update(targets).set({ ownerRevisionId: owner!.id, updatedAt: new Date() }).where(eq(targets.id, context.target.id));
   await SMDurcharbeitEvent(tx, { campaignId: context.campaign.id, targetId: context.target.id, actorUserId: smUserId, action: "owner_resolved",
     reason: "Automatische Verplanung beim Besuchsstart", beforeState: { ownerRevisionId: context.owner.id, smUserId: context.owner.smUserId },
@@ -152,7 +173,12 @@ export async function SMDurcharbeitPublicationPreview(executor: SMDurcharbeitExe
   const markets = await executor.select({ market: smMarkets, source: smSMDurcharbeitMarkets }).from(smSMDurcharbeitMarkets)
     .innerJoin(smMarkets,eq(smMarkets.id,smSMDurcharbeitMarkets.smMarketId)).where(inArray(smMarkets.id,marketIds)).orderBy(asc(smMarkets.id));
   if (markets.length !== marketIds.length || markets.some(r=>r.market.isDeleted || !r.market.isActive)) return fail("smdurcharbeit_roster_market_unavailable","Ein ausgewählter Durcharbeit-Markt ist nicht mehr aktiv.");
-  const roster = markets.map(row => ({ smMarketId: row.market.id, smUserId: row.source.SMDurcharbeitSmUserId }));
+  const imported = campaign.rosterSource === "import";
+  const draftByMarket = new Map(campaign.rosterDraft.map(row => [row.smMarketId, row]));
+  // Registry campaigns read the registry at publication; imported campaigns keep their own reviewed SM per market.
+  const roster = markets.map(row => imported
+    ? { smMarketId: row.market.id, smUserId: draftByMarket.get(row.market.id)?.smUserId ?? null, sourcePerson: draftByMarket.get(row.market.id)?.sourcePerson ?? null }
+    : { smMarketId: row.market.id, smUserId: row.source.SMDurcharbeitSmUserId });
   const peopleIds = [...new Set(roster.flatMap(r=>r.smUserId?[r.smUserId]:[]))];
   const people = peopleIds.length ? await executor.select({id:users.id,isActive:users.isActive,role:users.role,deletedAt:users.deletedAt}).from(users).where(inArray(users.id,peopleIds)).orderBy(asc(users.id)) : [];
   const activeIds = new Set(people.filter(p=>p.isActive && p.role==="sm" && !p.deletedAt).map(p=>p.id));
@@ -166,7 +192,7 @@ export async function SMDurcharbeitPublicationPreview(executor: SMDurcharbeitExe
       and ${inArray(sql`coalesce(replacement_sm_market_id,original_sm_market_id)`,marketIds)}
       and coalesce(replacement_work_date,original_work_date) between ${campaign.startDate}::date and ${campaign.endDate}::date order by id`);
   const previewToken = createHash("sha256").update(JSON.stringify({campaign,versionId:version.id,questionnaireRequiresActivation,markets,people,months,overlapping,legacy})).digest("hex");
-  return { campaign,version,questionnaireRequiresActivation,months,marketCount:markets.length,targetCount:markets.length*months.length,unresolved,overlapping,legacy,previewToken,markets,roster };
+  return { campaign,version,questionnaireRequiresActivation,months,marketCount:markets.length,targetCount:markets.length*months.length,unresolved,overlapping,legacy,previewToken,markets,roster,rosterSource:campaign.rosterSource };
 }
 export async function publishSMDurcharbeitCampaign(tx: SMDurcharbeitTx, id: string, actorId: string, input: {expectedRevision:number;previewToken:string;confirmOverlap?:boolean | undefined}) {
   await lockSmPlanning(tx);
@@ -176,16 +202,21 @@ export async function publishSMDurcharbeitCampaign(tx: SMDurcharbeitTx, id: stri
   const preview = await SMDurcharbeitPublicationPreview(tx,id);
   if (preview.campaign.status !== "draft") return fail("smdurcharbeit_campaign_not_draft","Diese Kampagne wurde bereits veröffentlicht.");
   if (preview.campaign.revision !== input.expectedRevision || preview.previewToken !== input.previewToken) return fail("smdurcharbeit_preview_stale","Die Vorschau wurde geändert. Bitte erneut prüfen.");
-  if (preview.unresolved.length) return fail("smdurcharbeit_roster_unassigned","Ein Markt hat keine gültige SM-ID im Durcharbeit-Marktbestand. Bitte dort die Verplanung prüfen.");
+  if (preview.unresolved.length) return fail("smdurcharbeit_roster_unassigned",preview.rosterSource === "import" ? "Ein importierter Markt hat keinen aktiven Shelf Merchandiser. Bitte die SM-Zuordnung prüfen." : "Ein Markt hat keine gültige SM-ID im Durcharbeit-Marktbestand. Bitte dort die Verplanung prüfen.");
   if ((preview.overlapping.length || preview.legacy.length) && !input.confirmOverlap) return fail("smdurcharbeit_roster_overlap","Es gibt bereits Kampagnen oder offene datierte Einsätze für diese Märkte. Bitte die Überschneidung ausdrücklich bestätigen.");
   const questionnaireActivated = await activateSMDurcharbeitQuestionnaire(tx, preview.version.id, actorId);
-  const memberRows = preview.markets.map(({market})=>({id:randomUUID(),campaignId:id,smMarketId:market.id}));
-  const periodRows = preview.months.map(month=>({id:randomUUID(),campaignId:id,month,questionnaireVersionId:preview.version.id}));
-  await tx.insert(memberships).values(memberRows); await tx.insert(periods).values(periodRows);
-  const drafts = new Map(preview.roster.map(r=>[r.smMarketId,r]));
+  const imported = preview.rosterSource === "import";
+  const drafts = new Map<string, { smMarketId: string; smUserId: string | null; sourcePerson?: string | null }>(preview.roster.map(r=>[r.smMarketId,r]));
   const sources = new Map(preview.markets.map(r=>[r.market.id,r]));
+  // Imported campaigns pin their reviewed SM as the campaign-scoped default; the registry is never written.
+  const memberRows = preview.markets.map(({market})=>({id:randomUUID(),campaignId:id,smMarketId:market.id,
+    ...(imported ? {defaultSmUserId:drafts.get(market.id)!.smUserId!,defaultSourcePerson:drafts.get(market.id)!.sourcePerson ?? null} : {})}));
+  const periodRows = preview.months.map(month=>({id:randomUUID(),campaignId:id,month,questionnaireVersionId:preview.version.id}));
+  for (let offset = 0; offset < memberRows.length; offset += 1000) await tx.insert(memberships).values(memberRows.slice(offset, offset + 1000));
+  await tx.insert(periods).values(periodRows);
   for (const period of periodRows) {
-    const ownerRows = memberRows.map(member=>({id:randomUUID(),campaignMarketId:member.id,month:period.month,smUserId:drafts.get(member.smMarketId)!.smUserId!,sourcePerson:sources.get(member.smMarketId)!.source.SMDurcharbeitVerplanung,reason:"Kampagne veröffentlicht",actorUserId:actorId}));
+    const ownerRows = memberRows.map(member=>({id:randomUUID(),campaignMarketId:member.id,month:period.month,smUserId:drafts.get(member.smMarketId)!.smUserId!,
+      sourcePerson:imported ? drafts.get(member.smMarketId)!.sourcePerson ?? null : sources.get(member.smMarketId)!.source.SMDurcharbeitVerplanung,reason:imported ? "Kampagne aus Tourimport veröffentlicht" : "Kampagne veröffentlicht",actorUserId:actorId}));
     await tx.insert(owners).values(ownerRows);
     await tx.insert(targets).values(memberRows.map((member,index)=>{
       const m = sources.get(member.smMarketId)!.market;
@@ -194,7 +225,7 @@ export async function publishSMDurcharbeitCampaign(tx: SMDurcharbeitTx, id: stri
     }));
   }
   await tx.update(campaigns).set({status:"published",rosterDraft:preview.roster,revision:sql`${campaigns.revision}+1`,updatedByUserId:actorId,updatedAt:new Date()}).where(eq(campaigns.id,id));
-  await SMDurcharbeitEvent(tx,{campaignId:id,actorUserId:actorId,action:"published",reason:"Monatliche Durcharbeit veröffentlicht",afterState:{months:preview.months,marketCount:preview.marketCount,questionnaireActivated,questionnaireTemplateId:preview.version.questionnaireTemplateId}});
+  await SMDurcharbeitEvent(tx,{campaignId:id,actorUserId:actorId,action:"published",reason:"Monatliche Durcharbeit veröffentlicht",afterState:{months:preview.months,marketCount:preview.marketCount,questionnaireActivated,questionnaireTemplateId:preview.version.questionnaireTemplateId,rosterSource:preview.rosterSource}});
 }
 
 export async function listSMDurcharbeitTargets(executor: SMDurcharbeitExecutor, input:{month:string;campaignId?:string;smUserId?:string;employeeVisible?:boolean}) {
@@ -254,7 +285,7 @@ export async function listSMDurcharbeitTargets(executor: SMDurcharbeitExecutor, 
     const available = r.campaign.status==="published" && month===SMDurcharbeitMonth(today) && today>=r.campaign.startDate && today<=r.campaign.endDate && r.target.eligibility==="required"
       && r.marketAvailable && Boolean(r.user?.isActive) && !r.user?.deletedAt && r.user?.role==="sm";
     const completion = history?.campaignCompletion ?? null;
-    return {id:r.target.id,revision:r.target.revision,campaignId:r.campaign.id,campaignName:r.campaign.name,campaignStatus:r.campaign.status,startDate:r.campaign.startDate,endDate:r.campaign.endDate,month,market:r.target.marketSnapshot,SMDurcharbeitSmOverride:r.SMDurcharbeitSmOverride,smUserId:r.effectiveSmUserId,smName:r.user ? `${r.user.firstName ?? ""} ${r.user.lastName ?? ""}`.trim() : "Keine SM-ID hinterlegt",eligibility:r.target.eligibility,waiverReason:r.target.waiverReason,completed:Boolean(completion),completedThisMonth:Boolean(history?.latestSubmissionId),campaignCompletion:completion,available,draftVisitId:history?.draftVisitId??null,latestVisitId:history?.latestVisitId??null,latestVisitSmUserId:history?.latestVisitSmUserId??null,latestSubmissionId:history?.latestSubmissionId??null,completedAt:history?.completedAt ? new Date(history.completedAt).toISOString() : null,visitCount:history?.visitCount??0};
+    return {id:r.target.id,revision:r.target.revision,campaignId:r.campaign.id,campaignName:r.campaign.name,campaignStatus:r.campaign.status,startDate:r.campaign.startDate,endDate:r.campaign.endDate,month,market:r.target.marketSnapshot,SMDurcharbeitSmOverride:r.SMDurcharbeitSmOverride,campaignDefaultSmUserId:r.member.defaultSmUserId??null,smUserId:r.effectiveSmUserId,smName:r.user ? `${r.user.firstName ?? ""} ${r.user.lastName ?? ""}`.trim() : "Keine SM-ID hinterlegt",eligibility:r.target.eligibility,waiverReason:r.target.waiverReason,completed:Boolean(completion),completedThisMonth:Boolean(history?.latestSubmissionId),campaignCompletion:completion,available,draftVisitId:history?.draftVisitId??null,latestVisitId:history?.latestVisitId??null,latestVisitSmUserId:history?.latestVisitSmUserId??null,latestSubmissionId:history?.latestSubmissionId??null,completedAt:history?.completedAt ? new Date(history.completedAt).toISOString() : null,visitCount:history?.visitCount??0};
   });
 }
 export async function reconcileSMDurcharbeitTarget(tx:SMDurcharbeitTx,targetId:string,actorId:string,action:string) {
@@ -293,12 +324,13 @@ export async function changeSMDurcharbeitMonthOwner(tx: SMDurcharbeitTx, targetI
   if (draft) return fail("smdurcharbeit_draft_protected", "Ein laufender Besuch muss zuerst beendet oder ausdrücklich verworfen werden.");
   if (context.target.latestSubmissionId) return fail("smdurcharbeit_completed_target_protected", "Ein erledigtes Monatsziel behält seinen ursprünglichen SM.");
   const [source] = await tx.select().from(smSMDurcharbeitMarkets).where(eq(smSMDurcharbeitMarkets.smMarketId, context.membership.smMarketId)).for("share");
-  const smUserId = input.SMDurcharbeitSmUserId ?? source?.SMDurcharbeitSmUserId;
+  const fallback = SMDurcharbeitMarketDefault(context.membership, source);
+  const smUserId = input.SMDurcharbeitSmUserId ?? fallback.smUserId;
   if (!smUserId) return fail("smdurcharbeit_owner_missing", "Im Durcharbeit-Markt ist keine Standard-SM-ID hinterlegt.");
   const [person] = await tx.select({ id: users.id }).from(users).where(and(eq(users.id, smUserId), eq(users.role, "sm"), eq(users.isActive, true), isNull(users.deletedAt))).limit(1).for("share");
   if (!person) return fail("smdurcharbeit_user_inactive", "Bitte einen aktiven Shelf Merchandiser auswählen.", 400);
   const [owner] = await tx.insert(owners).values({ campaignMarketId: context.membership.id, month: context.period.month, smUserId,
-    sourcePerson: source?.SMDurcharbeitVerplanung, reason: input.reason, actorUserId: actorId }).returning();
+    sourcePerson: fallback.sourcePerson, reason: input.reason, actorUserId: actorId }).returning();
   await tx.update(targets).set({ ownerRevisionId: owner!.id, revision: sql`${targets.revision}+1`, updatedAt: new Date() }).where(eq(targets.id, targetId));
   await SMDurcharbeitEvent(tx, { campaignId: context.campaign.id, targetId, actorUserId: actorId,
     action: input.SMDurcharbeitSmUserId === null ? "SMDurcharbeit_owner_automatic" : "SMDurcharbeit_owner_override", reason: input.reason,
