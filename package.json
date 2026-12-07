@@ -27,6 +27,7 @@
     "test:SMDurcharbeit-questionnaire-update": "tsx --test src/SMDurcharbeit-questionnaire-update.integration.test.ts",
     "test:SMDurcharbeit-campaign-import": "tsx --test src/SMDurcharbeit-campaign-import.integration.test.ts",
     "test:SMDurcharbeit-running-tours": "tsx --test src/SMDurcharbeit-running-tours.integration.test.ts",
+    "test:SMDurcharbeit-visit-move": "tsx --test src/SMDurcharbeit-visit-move.integration.test.ts",
     "test:SMDurcharbeit-pause": "tsx --test src/SMDurcharbeit-pause.integration.test.ts",
     "test:sm-kurti": "tsx --test src/sm-kurti.integration.test.ts",
     "test:kurti-identity": "node --import tsx --test src/kurti-identity.integration.test.ts",

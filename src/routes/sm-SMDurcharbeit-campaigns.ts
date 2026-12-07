@@ -23,6 +23,7 @@ import { applySMDurcharbeitCampaignOwners, previewSMDurcharbeitCampaignOwners } 
 import { applySMDurcharbeitQuestionnaireUpdate, previewSMDurcharbeitQuestionnaireUpdate } from "../sm-SMDurcharbeit-questionnaire-update.shared.js";
 import { SMDurcharbeitExportSchema, SMDurcharbeitExportOptions, SMDurcharbeitExportPreview, SMDurcharbeitExportReport } from "../sm-SMDurcharbeit-export.shared.js";
 import { SmManagementError } from "../sm-management.js";
+import { moveSMDurcharbeitVisit, previewSMDurcharbeitVisitMove } from "../sm-SMDurcharbeit-visit-move.shared.js";
 
 const date = z.string().refine(isIsoDate, "Ungültiges Datum.");
 const uuid = z.string().uuid();
@@ -224,6 +225,29 @@ adminSMDurcharbeitCampaignsRouter.post("/targets/:targetId/cancel-draft", async 
     const result = await db.transaction(tx => cancelSMDurcharbeitDraft(tx, id(req, "targetId"), actor(req), input));
     await cleanupSMDurcharbeitDraftPhotos(result.photoRows);
     res.json({ cancelled: true });
+  } catch (error) { if (!errorResponse(error, res)) next(error); }
+});
+// Admin correction (meeting 24.11.2026): a visit recorded at the wrong market moves to the market that was actually visited.
+// Field staff cannot do this themselves and there is no request flow. Customer accounts never get this correction.
+const visitMoveSchema = z.object({ visitId: uuid, destinationTargetId: uuid }).strict();
+function requireStaffAdmin(req: AuthedRequest) {
+  if (!["admin", "sm_admin"].includes(req.authUser?.role ?? "")) throw new SMDurcharbeitCampaignError(403, "smdurcharbeit_move_forbidden", "Nur Admins können Besuche auf einen anderen Markt umhängen.");
+}
+adminSMDurcharbeitCampaignsRouter.post("/targets/:targetId/move-visit/preview", async (req: AuthedRequest, res, next) => {
+  try {
+    requireStaffAdmin(req);
+    const input = visitMoveSchema.parse(req.body);
+    res.json(await previewSMDurcharbeitVisitMove(db, { sourceTargetId: id(req, "targetId"), ...input }));
+  } catch (error) { if (!errorResponse(error, res)) next(error); }
+});
+adminSMDurcharbeitCampaignsRouter.post("/targets/:targetId/move-visit", async (req: AuthedRequest, res, next) => {
+  try {
+    requireStaffAdmin(req);
+    const input = visitMoveSchema.extend({ expectedRevision: z.number().int().positive(), expectedDestinationRevision: z.number().int().positive(),
+      reason: z.string().trim().min(3).max(1000), confirmation: z.literal("MOVE_SMDURCHARBEIT_VISIT") }).strict().parse(req.body);
+    const { confirmation: _confirmation, ...move } = input;
+    const result = await db.transaction(tx => moveSMDurcharbeitVisit(tx, actor(req), { sourceTargetId: id(req, "targetId"), ...move }));
+    res.json({ moved: result });
   } catch (error) { if (!errorResponse(error, res)) next(error); }
 });
 adminSMDurcharbeitCampaignsRouter.patch("/:campaignId/state", async (req: AuthedRequest, res, next) => {

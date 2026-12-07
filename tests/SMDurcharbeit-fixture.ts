@@ -182,6 +182,9 @@ export async function createSMDurcharbeitFixture(options: { photoStorage?: { fro
     }, options.clock ?? Date),
     "../sm-SMDurcharbeit-owner-bulk.shared.js": ownerBulk,
     "../sm-SMDurcharbeit-market-edit.shared.js": marketEdit,
+    "../sm-SMDurcharbeit-visit-move.shared.js": await isolatedModule<typeof import("../src/sm-SMDurcharbeit-visit-move.shared.js")>(new URL("../src/sm-SMDurcharbeit-visit-move.shared.ts", import.meta.url), {
+      "./lib/schema.js": schema, "./sm-SMDurcharbeit-campaign.shared.js": monthly, "./sm-SMDurcharbeit-answer-reuse.shared.js": monthlyAnswerReuse,
+    }, options.clock ?? Date),
     ...base, "./sm-management.js": managed, "./sm-visits.js": runtime, "../sm-planning.shared.js": planning, "../sm-SMDurcharbeit-report.shared.js": monthlyReport,
   }, options.clock ?? Date);
   app.use("/sm/smdurcharbeit", campaignRoutes.SMDurcharbeitCampaignsRouter);
