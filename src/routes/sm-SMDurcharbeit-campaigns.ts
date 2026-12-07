@@ -10,7 +10,7 @@ import { smSMDurcharbeitCampaigns as campaigns, smSMDurcharbeitCampaignMarkets a
   smSMDurcharbeitPeriods as periods, smSMDurcharbeitTargets as targets, smSMDurcharbeitOwnerRevisions as owners,
   smSMDurcharbeitVisits as visits, smSMDurcharbeitEvents as events, smQuestionnaireSubmissions as submissions,
   smMarkets, smSMDurcharbeitMarkets, smQuestionnaireVersions, smQuestionnaireTemplates, users } from "../lib/schema.js";
-import { SMDurcharbeitCampaignError, SMDurcharbeitToday, SMDurcharbeitMonth, SMDurcharbeitMonths, SMDurcharbeitEvent,
+import { SMDurcharbeitCampaignError, SMDurcharbeitToday, SMDurcharbeitMonth, SMDurcharbeitMonths, SMDurcharbeitEvent, SMDurcharbeitCampaignRunningOn,
   SMDurcharbeitPublicationPreview, publishSMDurcharbeitCampaign, listSMDurcharbeitTargets, loadSMDurcharbeitTarget,
   assertSMDurcharbeitAvailable, assertSMDurcharbeitEmployeeVisible, loadSMDurcharbeitVersion, editSMDurcharbeitTarget, changeSMDurcharbeitMonthOwner, resolveSMDurcharbeitRoster, SMDurcharbeitEffectiveOwner, SMDurcharbeitMarketDefault } from "../sm-SMDurcharbeit-campaign.shared.js";
 import { initializeSMDurcharbeitVisit, cancelSMDurcharbeitDraft, cleanupSMDurcharbeitDraftPhotos } from "./sm-visits.js";
@@ -323,13 +323,14 @@ SMDurcharbeitCampaignsRouter.use(requireAuth(["sm"]));
 SMDurcharbeitCampaignsRouter.get("/targets", async (req: AuthedRequest, res, next) => {
   try {
     const input = z.object({ month: date.optional() }).strict().parse(req.query);
-    const currentMonth = SMDurcharbeitMonth(), month = SMDurcharbeitMonth(input.month ?? currentMonth), smUserId = actor(req);
+    // Each tour stands on its own while it runs today; ended or not yet started tours never mix into the SM's list.
+    const today = SMDurcharbeitToday(), currentMonth = SMDurcharbeitMonth(today), month = SMDurcharbeitMonth(input.month ?? currentMonth), smUserId = actor(req);
     const [monthlyTargets, ownedMonths] = await Promise.all([
-      listSMDurcharbeitTargets(db, { smUserId, month, employeeVisible: true }),
+      listSMDurcharbeitTargets(db, { smUserId, month, employeeVisible: true, runningOn: today }),
       db.selectDistinct({ month: periods.month }).from(targets).innerJoin(periods, eq(periods.id, targets.periodId))
         .innerJoin(campaigns, eq(campaigns.id, targets.campaignId)).innerJoin(owners, eq(owners.id, targets.ownerRevisionId))
         .innerJoin(members, eq(members.id, targets.campaignMarketId)).leftJoin(smSMDurcharbeitMarkets, eq(smSMDurcharbeitMarkets.smMarketId, members.smMarketId))
-        .where(and(eq(SMDurcharbeitEffectiveOwner(), smUserId), sql`${campaigns.status} not in ('draft','paused')`)).orderBy(asc(periods.month)),
+        .where(and(eq(SMDurcharbeitEffectiveOwner(), smUserId), SMDurcharbeitCampaignRunningOn(today))).orderBy(asc(periods.month)),
     ]);
     res.json({ month, currentMonth, months: ownedMonths.map(period => period.month), targets: monthlyTargets });
   }

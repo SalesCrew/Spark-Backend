@@ -228,12 +228,18 @@ export async function publishSMDurcharbeitCampaign(tx: SMDurcharbeitTx, id: stri
   await SMDurcharbeitEvent(tx,{campaignId:id,actorUserId:actorId,action:"published",reason:"Monatliche Durcharbeit veröffentlicht",afterState:{months:preview.months,marketCount:preview.marketCount,questionnaireActivated,questionnaireTemplateId:preview.version.questionnaireTemplateId,rosterSource:preview.rosterSource}});
 }
 
-export async function listSMDurcharbeitTargets(executor: SMDurcharbeitExecutor, input:{month:string;campaignId?:string;smUserId?:string;employeeVisible?:boolean}) {
+/** Like GM campaigns: a tour exists for the SM only while it is published and today lies within its dates. */
+export function SMDurcharbeitCampaignRunningOn(day: string) {
+  if (!isIsoDate(day)) return fail("smdurcharbeit_day_invalid", "Ungültiges Datum.", 400);
+  return sql`(${campaigns.status} = 'published' and ${campaigns.startDate} <= ${day}::date and ${campaigns.endDate} >= ${day}::date)`;
+}
+export async function listSMDurcharbeitTargets(executor: SMDurcharbeitExecutor, input:{month:string;campaignId?:string;smUserId?:string;employeeVisible?:boolean;runningOn?:string}) {
   const month = SMDurcharbeitMonth(input.month);
   const filters = [eq(periods.month,month),sql`${campaigns.status} <> 'draft'`];
   if (input.campaignId) filters.push(eq(campaigns.id,input.campaignId));
   if (input.smUserId) filters.push(eq(SMDurcharbeitEffectiveOwner(),input.smUserId));
   if (input.employeeVisible) filters.push(sql`${campaigns.status} <> 'paused'`);
+  if (input.runningOn) filters.push(SMDurcharbeitCampaignRunningOn(input.runningOn));
   const rows = await executor.select({target:targets,campaign:campaigns,period:periods,owner:owners,member:memberships,effectiveSmUserId:SMDurcharbeitEffectiveOwner(), SMDurcharbeitSmOverride: SMDurcharbeitHasSmOverride(),
     marketAvailable: sql<boolean>`not ${smMarkets.isDeleted} and ${smMarkets.isActive}`,
     user:{firstName:users.firstName,lastName:users.lastName,isActive:users.isActive,deletedAt:users.deletedAt,role:users.role}})
