@@ -26,6 +26,11 @@ export type IppGmAdjustmentEvent = {
   baseCalculatedIpp: number;
   baseSampleCount: number;
   baseFingerprint: string;
+  /**
+   * "regular": saved against the regular base without Zusatz-GM work, the base the admin dialog shows.
+   * "legacy": saved before that, against a base that may include Zusatz-GM work.
+   */
+  baseScope: "regular" | "legacy";
   reason: string;
   createdByUserId: string;
   createdByName: string;
@@ -52,6 +57,8 @@ export type EffectiveGmIppPeriodRow = {
   calculationSource: "finalized" | "live" | "live_fallback" | "no_data";
   adjustment: IppGmAdjustmentEvent | null;
   adjustmentIsStale: boolean;
+  /** Latest stored event for this GL and RED month, also when it is a reset or not applied here. Needed to save the next one. */
+  latestRevisionNumber: number | null;
 };
 
 type MarketSample = {
@@ -102,7 +109,12 @@ function roundIpp(value: number): number {
   return Number(value.toFixed(4));
 }
 
+// New corrections are saved against the regular base (without Zusatz-GM work). The stored fingerprint carries
+// this prefix so a correction made on that base can be told apart from older ones in RED months a Zusatz-GM shared.
+const REGULAR_BASE_PREFIX = "regular:";
+
 function mapAdjustmentEvent(row: AdjustmentSqlRow): IppGmAdjustmentEvent {
+  const regular = row.base_fingerprint.startsWith(REGULAR_BASE_PREFIX);
   return {
     id: row.id,
     revisionNumber: Number(row.revision_number),
@@ -113,7 +125,8 @@ function mapAdjustmentEvent(row: AdjustmentSqlRow): IppGmAdjustmentEvent {
     correctedIpp: row.corrected_ipp == null ? null : toNumber(row.corrected_ipp),
     baseCalculatedIpp: toNumber(row.base_calculated_ipp),
     baseSampleCount: Number(row.base_sample_count ?? 0),
-    baseFingerprint: row.base_fingerprint,
+    baseFingerprint: regular ? row.base_fingerprint.slice(REGULAR_BASE_PREFIX.length) : row.base_fingerprint,
+    baseScope: regular ? "regular" : "legacy",
     reason: row.reason,
     createdByUserId: row.created_by_user_id,
     createdByName: row.created_by_name,
@@ -329,7 +342,10 @@ export async function loadEffectiveGmIppPeriods(input: {
     for (const gm of eligibleGms) {
       const key = `${gm.id}::${period.id}`;
       const gmSamples = samplesByKey.get(key) ?? [];
-      const latestEvent = supplementalKeys.has(key) ? null : latestEvents.get(key) ?? null;
+      const storedLatest = latestEvents.get(key) ?? null;
+      // In RED months a Zusatz-GM shared, the regular view ignores older corrections: they were made on a base
+      // that included the Zusatz-GM. Corrections saved on the regular base (what the dialog shows) do apply.
+      const latestEvent = supplementalKeys.has(key) && storedLatest?.baseScope !== "regular" ? null : storedLatest;
       if (!includeGmIppPeriod({
         isActive: gm.isActive,
         includeEmptyGms: Boolean(input.includeEmptyGms),
@@ -371,6 +387,7 @@ export async function loadEffectiveGmIppPeriods(input: {
         calculationSource,
         adjustment: activeAdjustment,
         adjustmentIsStale: Boolean(activeAdjustment && activeAdjustment.baseFingerprint !== baseFingerprint),
+        latestRevisionNumber: storedLatest?.revisionNumber ?? null,
       });
     }
   }
@@ -412,11 +429,14 @@ export class IppAdjustmentConflictError extends Error {
   }
 }
 
+// The admin correction dialog lists the regular base without Zusatz-GM work (routes/ipp.ts). Saving must check
+// against that same base, otherwise GLs whose markets a Zusatz-GM also visited can never save.
 async function loadCurrentBase(gmUserId: string, redPeriodId: string) {
   const [row] = await loadEffectiveGmIppPeriods({
     redPeriodIds: [redPeriodId],
     gmUserIds: [gmUserId],
     includeEmptyGms: true,
+    excludeSupplementalGms: true,
   });
   if (!row) throw new IppAdjustmentConflictError("ipp_adjustment_target_not_found", "GL oder RED-Monat wurde nicht gefunden.");
   return row;
@@ -485,7 +505,7 @@ export async function appendIppAdjustmentEvent(input: {
         base_calculated_ipp, base_sample_count, base_fingerprint, reason, created_by_user_id
       ) values (
         ${input.requestId}, ${input.gmUserId}, ${input.redPeriodId}, ${input.eventType}, ${input.correctedIpp},
-        ${base.calculatedIpp}, ${base.marketSampleCount}, ${base.baseFingerprint}, ${input.reason.trim()}, ${input.createdByUserId}
+        ${base.calculatedIpp}, ${base.marketSampleCount}, ${`${REGULAR_BASE_PREFIX}${base.baseFingerprint}`}, ${input.reason.trim()}, ${input.createdByUserId}
       )
     `;
   });
