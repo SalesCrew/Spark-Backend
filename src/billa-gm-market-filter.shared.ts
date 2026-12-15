@@ -42,6 +42,29 @@ function isBillaMarket(input: Pick<BillaGmFilterMarket, "name" | "dbName">): boo
   return `${input.name ?? ""} ${input.dbName ?? ""}`.toUpperCase().includes("BILLA");
 }
 
+export type BillaGmVisibilityMarket = Pick<
+  BillaGmFilterMarket,
+  "name" | "dbName" | "kuehlerStammnr" | "cokeMasterNumber" | "flexNumber"
+>;
+
+function marketMatchesBillaGmFilter(market: BillaGmVisibilityMarket, matchValues: readonly string[]): boolean {
+  const allowed = new Set(matchValues);
+  return [market.kuehlerStammnr, market.cokeMasterNumber, market.flexNumber].some((value) => {
+    const normalized = normalizeBillaGmFilterValue(value);
+    return normalized ? allowed.has(normalized) : false;
+  });
+}
+
+/**
+ * Which markets a Billa GM may work in. Market search, market details and visit start all use this rule,
+ * so a market that is offered can also be started. A personal market list, when present, decides on its
+ * own (it may contain non-Billa markets); without one, only Billa markets qualify.
+ * `billaGmMarketSqlCondition` in routes/markets.ts is the SQL form of the same rule.
+ */
+export function isMarketVisibleForBillaGm(market: BillaGmVisibilityMarket, matchValues: readonly string[]): boolean {
+  return matchValues.length > 0 ? marketMatchesBillaGmFilter(market, matchValues) : isBillaMarket(market);
+}
+
 function candidateNameKeys(candidate: BillaGmFilterCandidate): Set<string> {
   return new Set(
     [

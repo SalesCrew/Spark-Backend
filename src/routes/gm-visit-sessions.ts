@@ -21,6 +21,7 @@ import { isSpezialfrageActive } from "../lib/spezialfragen-period.js";
 import { isQuestionApplicableToMarketChain } from "../lib/question-chain-applicability.js";
 import { readRequestedCommentChange, requestedCommentSummary } from "../lib/answer-change-request.js";
 import { requireAuth, type AuthedRequest } from "../middleware/auth.js";
+import { isMarketVisibleForBillaGm } from "../billa-gm-market-filter.shared.js";
 import { supabaseAdmin } from "../lib/supabase.js";
 import {
   respondTimelineValidationError,
@@ -37,6 +38,7 @@ import {
   marketKuehlerUnits,
   markets,
   photoTags,
+  specialArthurFilter,
   users,
   visitAnswerChangeRequests,
   visitAnswerMatrixCells,
@@ -108,10 +110,6 @@ type VisitSectionName = (typeof SECTION_ORDER)[number];
 type FragebogenScope = "main" | "kuehler" | "mhd" | "durcharbeit";
 const VISIT_PHOTOS_BUCKET = "visit-photos";
 const VISIT_PHOTO_READ_URL_TTL_SECONDS = 30 * 60;
-
-function isBillaMarketRow(input: { name: string | null | undefined; dbName: string | null | undefined }): boolean {
-  return `${input.name ?? ""} ${input.dbName ?? ""}`.toUpperCase().includes("BILLA");
-}
 
 function fragebogenScopeForVisitSection(section: VisitSectionName): FragebogenScope {
   if (section === "kuehler") return "kuehler";
@@ -887,7 +885,13 @@ async function resolveVisitSectionsForSelection(input: {
     )
   )`;
   const [marketRow] = await db
-    .select({ name: markets.name, dbName: markets.dbName })
+    .select({
+      name: markets.name,
+      dbName: markets.dbName,
+      kuehlerStammnr: markets.kuehlerStammnr,
+      cokeMasterNumber: markets.cokeMasterNumber,
+      flexNumber: markets.flexNumber,
+    })
     .from(markets)
     .where(and(eq(markets.id, input.marketId), eq(markets.isDeleted, false)))
     .limit(1);
@@ -897,7 +901,19 @@ async function resolveVisitSectionsForSelection(input: {
     .from(users)
     .where(eq(users.id, input.gmUserId))
     .limit(1);
-  const canUseGlobalFlexFallback = !gmUser?.isBillaGm || isBillaMarketRow(marketRow ?? { name: "", dbName: "" });
+  // Same market rule as the GM market search, so every offered Flex market can also be started.
+  const billaGmFilterValues = gmUser?.isBillaGm
+    ? (
+        await db
+          .select({ matchValue: specialArthurFilter.matchValue })
+          .from(specialArthurFilter)
+          .where(and(eq(specialArthurFilter.gmUserId, input.gmUserId), eq(specialArthurFilter.isDeleted, false)))
+      )
+        .map((row) => row.matchValue)
+        .filter((value) => value.length > 0)
+    : [];
+  const canUseGlobalFlexFallback = !gmUser?.isBillaGm
+    || Boolean(marketRow && isMarketVisibleForBillaGm(marketRow, billaGmFilterValues));
   const selectedCampaignAudienceCondition = or(
     and(ne(campaigns.section, "flex"), eq(campaignMarketAssignments.gmUserId, input.gmUserId)),
     and(

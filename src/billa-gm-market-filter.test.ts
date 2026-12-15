@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resolveBillaGmFilterEnrollment } from "./billa-gm-market-filter.shared.js";
+import { isMarketVisibleForBillaGm, resolveBillaGmFilterEnrollment } from "./billa-gm-market-filter.shared.js";
 
 const arthur = {
   id: "f154ed72-0f70-4d00-86df-50da233217cb",
@@ -62,4 +62,18 @@ test("falls back to the Flex number only when no canonical identifier exists", (
     ),
     { gmUserId: arthur.id, matchValue: "S0969" },
   );
+});
+
+test("a Billa GM's personal market list decides which markets count, including non-Billa markets", () => {
+  const adeg = { name: "ADEG Testmarkt", dbName: "ADEG", kuehlerStammnr: null, cokeMasterNumber: " 9000 0002 ", flexNumber: null };
+  const billa = { name: "Billa", dbName: "Billa", kuehlerStammnr: null, cokeMasterNumber: "90000001", flexNumber: "s0969" };
+  assert.equal(isMarketVisibleForBillaGm(adeg, ["90000002"]), true, "listed non-Billa market");
+  assert.equal(isMarketVisibleForBillaGm(billa, ["90000002"]), false, "unlisted Billa market");
+  assert.equal(isMarketVisibleForBillaGm(billa, ["S0969"]), true, "Flex number matches after normalising");
+});
+
+test("without a personal market list a Billa GM keeps only Billa markets", () => {
+  const empty = { kuehlerStammnr: null, cokeMasterNumber: null, flexNumber: null };
+  assert.equal(isMarketVisibleForBillaGm({ ...empty, name: "BILLA PLUS Wien", dbName: null }, []), true);
+  assert.equal(isMarketVisibleForBillaGm({ ...empty, name: "Spar Testmarkt", dbName: "SPAR" }, []), false);
 });

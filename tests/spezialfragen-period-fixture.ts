@@ -18,6 +18,7 @@ import * as answerValidation from '../src/lib/visit-session-answer-validation.js
 import { modelDatabase } from '../src/lib/praemien-workspace.js';
 import * as answerReuse from '../src/lib/visit-answer-reuse.js';
 import * as quarterRecovery from '../src/lib/visit-quarter-recovery.js';
+import * as billaGmMarketFilter from '../src/billa-gm-market-filter.shared.js';
 import { isolatedModule } from './isolated-module.js';
 
 export async function spezialfragenPeriodFixture(initialTime?: Date, withCampaigns = false, withAnswerReuse = false) {
@@ -81,7 +82,7 @@ export async function spezialfragenPeriodFixture(initialTime?: Date, withCampaig
     return activeTransaction ? (await activeTransaction.execute(sql.raw(parts.join('')))).rows : (await pg.query(parts.join(''))).rows;
   };
   const logger = { logger: { warn() {}, info() {}, error() {} }, logAction() {}, startActionTimer: () => 0, aggregateHighVolumeLoad() {}, getRequestLogMeta: () => ({}), markErrorAsLogged() {}, serializeError: (error: Error) => ({ message: error.message }) };
-  const base = { '../lib/db.js': { db, sql: pgSql }, '../lib/schema.js': schema, '../lib/logger.js': logger, '../middleware/auth.js': auth, '../lib/spezialfragen-period.js': period, '../lib/question-chain-applicability.js': chainApplicability };
+  const base = { '../lib/db.js': { db, sql: pgSql }, '../lib/schema.js': schema, '../lib/logger.js': logger, '../middleware/auth.js': auth, '../lib/spezialfragen-period.js': period, '../lib/question-chain-applicability.js': chainApplicability, '../billa-gm-market-filter.shared.js': billaGmMarketFilter };
   async function replacementsFor(file: string) {
     const result: Record<string, unknown> = {};
     const src = await readFile(new URL(file, import.meta.url), 'utf8');

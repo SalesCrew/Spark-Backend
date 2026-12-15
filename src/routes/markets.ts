@@ -16,7 +16,7 @@ import { selectEffectiveFlexCampaigns } from "../lib/flex-campaign-selection.js"
 import { isQuestionApplicableToMarketChain } from "../lib/question-chain-applicability.js";
 import { normalizeCrossDomainMarketIdentity } from "../market-identity.shared.js";
 import { resolveCurrentRedPeriod } from "../lib/red-month-periods.js";
-import { resolveBillaGmFilterEnrollment } from "../billa-gm-market-filter.shared.js";
+import { isMarketVisibleForBillaGm, resolveBillaGmFilterEnrollment } from "../billa-gm-market-filter.shared.js";
 import { planGmMarketSnapshot, planKuehlerMarketSnapshot } from "../gm-market-snapshot.shared.js";
 import { classifyUniversumImportRow } from "../universum-import.shared.js";
 import { assertUniversePromotion, MarketClassificationError, resolveMarketClassification } from "../market-classification.shared.js";
@@ -112,10 +112,6 @@ function deriveChainLabel(input: { name: string; dbName: string }): string {
   return input.name.split(" ")[0]?.toUpperCase() || "MARKT";
 }
 
-function isBillaMarketRow(input: { name: string | null | undefined; dbName: string | null | undefined }): boolean {
-  return `${input.name ?? ""} ${input.dbName ?? ""}`.toUpperCase().includes("BILLA");
-}
-
 function billaMarketSqlCondition() {
   return or(ilike(markets.name, "%billa%"), ilike(markets.dbName, "%billa%"));
 }
@@ -141,6 +137,7 @@ function specialArthurMarketSqlCondition(matchValues: string[]) {
   );
 }
 
+// SQL form of isMarketVisibleForBillaGm (billa-gm-market-filter.shared.ts); keep both in step.
 function billaGmMarketSqlCondition(matchValues: string[]) {
   return specialArthurMarketSqlCondition(matchValues) ?? billaMarketSqlCondition();
 }
@@ -207,35 +204,6 @@ async function ensureAssignedBillaGmFilterEntry(
     ...enrollment,
     inserted: insertedRows.length > 0,
   };
-}
-
-function marketMatchesSpecialArthurFilter(
-  market: {
-    kuehlerStammnr: string | null;
-    cokeMasterNumber: string | null;
-    flexNumber: string | null;
-  },
-  matchValues: string[],
-): boolean {
-  if (matchValues.length === 0) return true;
-  const allowed = new Set(matchValues);
-  return [market.kuehlerStammnr, market.cokeMasterNumber, market.flexNumber].some((value) => {
-    const normalized = normalizeSpecialArthurMatchValue(value);
-    return normalized ? allowed.has(normalized) : false;
-  });
-}
-
-function isMarketVisibleForBillaGm(
-  market: {
-    name: string | null;
-    dbName: string | null;
-    kuehlerStammnr: string | null;
-    cokeMasterNumber: string | null;
-    flexNumber: string | null;
-  },
-  matchValues: string[],
-): boolean {
-  return matchValues.length > 0 ? marketMatchesSpecialArthurFilter(market, matchValues) : isBillaMarketRow(market);
 }
 
 function extractConfiguredPhotoTagIds(config: Record<string, unknown>): string[] {
