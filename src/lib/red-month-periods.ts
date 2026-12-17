@@ -11,7 +11,8 @@ import {
 import { redMonthPeriods, redMonthYears } from "./schema.js";
 
 const DEFAULT_TIMEZONE = "Europe/Vienna";
-const DEFAULT_PERIOD_COUNT = 13;
+// 12 periods of 4/4/5 weeks = 52 weeks: the year ends where the next one starts.
+const DEFAULT_PERIOD_COUNT = 12;
 const DEFAULT_CYCLE_WEEKS = [4, 4, 5] as const;
 const RED_MONTH_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -64,6 +65,79 @@ function makeRedMonthError(message: string, code: string, statusCode = 409): Err
   error.statusCode = statusCode;
   error.code = code;
   return error;
+}
+
+function formatDeDate(date: Date): string {
+  return `${String(date.getDate()).padStart(2, "0")}.${String(date.getMonth() + 1).padStart(2, "0")}.${date.getFullYear()}`;
+}
+
+type RedMonthReader = Pick<typeof db, "select">;
+
+/**
+ * Persisted RED periods must not overlap a new or edited year. The start-date unique index only catches
+ * identical starts, and its violation used to surface as a generic server error.
+ */
+export async function findRedMonthOverlapMessage(
+  periods: GeneratedRedMonthPeriod[],
+  options: { excludeYearId?: string; reader?: RedMonthReader } = {},
+): Promise<string | null> {
+  const first = periods[0];
+  const last = periods[periods.length - 1];
+  if (!first || !last) return null;
+  const conditions = [
+    eq(redMonthPeriods.isDeleted, false),
+    lte(redMonthPeriods.startDate, toYmd(last.lookupEnd)),
+    gte(redMonthPeriods.lookupEndDate, toYmd(first.start)),
+  ];
+  if (options.excludeYearId) conditions.push(ne(redMonthPeriods.redMonthYearId, options.excludeYearId));
+  const [conflict] = await (options.reader ?? db)
+    .select({
+      redYear: redMonthPeriods.redYear,
+      label: redMonthPeriods.label,
+      startDate: redMonthPeriods.startDate,
+      endDate: redMonthPeriods.endDate,
+      lookupEndDate: redMonthPeriods.lookupEndDate,
+    })
+    .from(redMonthPeriods)
+    .where(and(...conditions))
+    .orderBy(asc(redMonthPeriods.startDate))
+    .limit(1);
+  if (!conflict) return null;
+  const conflictStart = parseYmdDate(conflict.startDate);
+  const range = `${formatDeDate(conflictStart)}–${formatDeDate(parseYmdDate(conflict.endDate))}`;
+  const base = `Überschneidet sich mit ${conflict.label} / ${conflict.redYear} (${range}).`;
+  if (conflictStart <= first.start) {
+    return `${base} Das RED-Jahr kann frühestens am ${formatDeDate(addDays(parseYmdDate(conflict.lookupEndDate), 1))} starten.`;
+  }
+  return `${base} Bitte weniger Perioden wählen, damit das RED-Jahr vor dem ${formatDeDate(conflictStart)} endet.`;
+}
+
+async function assertNoRedMonthOverlap(
+  reader: RedMonthReader,
+  periods: GeneratedRedMonthPeriod[],
+  excludeYearId?: string,
+): Promise<void> {
+  const message = await findRedMonthOverlapMessage(periods, { reader, ...(excludeYearId ? { excludeYearId } : {}) });
+  if (message) throw makeRedMonthError(message, "red_month_period_overlap", 409);
+}
+
+function isPeriodStartUniqueViolation(error: unknown): boolean {
+  let current = error as { code?: unknown; constraint_name?: unknown; constraint?: unknown; message?: unknown; cause?: unknown } | null;
+  for (let depth = 0; current && depth < 4; depth += 1) {
+    const names = [current.constraint_name, current.constraint, current.message].map((value) => String(value ?? ""));
+    if (current.code === "23505" && names.some((value) => value.includes("red_month_periods_start_date_unique"))) return true;
+    current = current.cause as typeof current;
+  }
+  return false;
+}
+
+function mapRedMonthWriteError(error: unknown): unknown {
+  if (!isPeriodStartUniqueViolation(error)) return error;
+  return makeRedMonthError(
+    "Ein RED-Monat mit diesem Startdatum ist bereits gespeichert. Bitte ein späteres Startdatum wählen.",
+    "red_month_period_overlap",
+    409,
+  );
 }
 
 function toYmd(date: Date): string {
@@ -407,6 +481,7 @@ export async function createRedMonthYear(input: {
     if (existing) {
       throw makeRedMonthError("Dieses RED-Jahr existiert bereits.", "red_month_year_exists", 409);
     }
+    await assertNoRedMonthOverlap(tx, periods);
 
     const [yearRow] = await tx
       .insert(redMonthYears)
@@ -452,6 +527,8 @@ export async function createRedMonthYear(input: {
       yearRow,
       periodRows: insertedPeriods,
     };
+  }).catch((error: unknown) => {
+    throw mapRedMonthWriteError(error);
   });
 
   await refreshRedMonthPeriodCache();
@@ -490,6 +567,7 @@ export async function updateDraftRedMonthYear(input: {
     if (existing.status !== "draft") {
       throw makeRedMonthError("Nur zukünftige Entwürfe können bearbeitet werden.", "red_month_year_not_editable", 409);
     }
+    await assertNoRedMonthOverlap(tx, periods, existing.id);
 
     const [yearRow] = await tx
       .update(redMonthYears)
@@ -531,6 +609,8 @@ export async function updateDraftRedMonthYear(input: {
       .returning();
 
     return { yearRow, periodRows };
+  }).catch((error: unknown) => {
+    throw mapRedMonthWriteError(error);
   });
 
   await refreshRedMonthPeriodCache();

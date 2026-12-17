@@ -1,10 +1,11 @@
-import { Router } from "express";
+import { Router, type Response } from "express";
 import { z } from "zod";
 import { requireKundeAdminPermission } from "../lib/kunde-access.js";
 import { logAction, startActionTimer } from "../lib/logger.js";
 import {
   activateRedMonthYear,
   createRedMonthYear,
+  findRedMonthOverlapMessage,
   generateRedMonthPeriodsPreview,
   listRedMonthPeriods,
   listRedMonthYears,
@@ -36,20 +37,31 @@ const previewYearSchema = z
     redYear: z.number().int().min(2000).max(2100),
     anchorStart: z.string().regex(ymdRegex),
     cycleWeeks: z.array(z.number().int().positive()).min(1).default([4, 4, 5]),
-    periodCount: z.number().int().positive().max(20).default(13),
+    periodCount: z.number().int().positive().max(20).default(12),
     timezone: z.string().trim().min(1).optional(),
+    // Draft being edited: its own periods are not an overlap.
+    yearId: z.string().uuid().optional(),
   })
   .strict();
 
-const createYearSchema = previewYearSchema.extend({
+const createYearSchema = previewYearSchema.omit({ yearId: true }).extend({
   status: z.enum(["draft", "active", "locked"]).optional(),
 });
+
+/** RED month rule violations (overlap, existing year, not editable) are meant for the admin, not the generic 500 text. */
+function sendRedMonthClientError(res: Response, error: unknown): boolean {
+  const candidate = error as { code?: unknown; statusCode?: unknown; message?: unknown } | null;
+  if (!candidate || typeof candidate.code !== "string" || !candidate.code.startsWith("red_month_")) return false;
+  if (typeof candidate.statusCode !== "number" || candidate.statusCode < 400 || candidate.statusCode >= 500) return false;
+  res.status(candidate.statusCode).json({ error: String(candidate.message ?? "RED-Jahr ist ungültig."), code: candidate.code });
+  return true;
+}
 
 const updateYearSchema = z
   .object({
     anchorStart: z.string().regex(ymdRegex),
     cycleWeeks: z.array(z.number().int().positive()).min(1),
-    periodCount: z.number().int().positive().max(20).default(13),
+    periodCount: z.number().int().positive().max(20).default(12),
     timezone: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -229,7 +241,9 @@ adminRedMonthRouter.post("/red-month/years/preview", async (req, res, next) => {
       return;
     }
     const periods = generateRedMonthPeriodsPreview(parsed.data);
+    const overlap = await findRedMonthOverlapMessage(periods, parsed.data.yearId ? { excludeYearId: parsed.data.yearId } : {});
     res.status(200).json({
+      overlap,
       year: {
         redYear: parsed.data.redYear,
         anchorStart: parsed.data.anchorStart,
@@ -241,6 +255,7 @@ adminRedMonthRouter.post("/red-month/years/preview", async (req, res, next) => {
       periods: periods.map(formatGeneratedPeriodDto),
     });
   } catch (error) {
+    if (sendRedMonthClientError(res, error)) return;
     next(error);
   }
 });
@@ -267,6 +282,7 @@ adminRedMonthRouter.post("/red-month/years", async (req: AuthedRequest, res, nex
       periods: created.periods.map((period) => formatPeriodDto(period, current)),
     });
   } catch (error) {
+    if (sendRedMonthClientError(res, error)) return;
     next(error);
   }
 });
@@ -291,6 +307,7 @@ adminRedMonthRouter.patch("/red-month/years/:id", async (req, res, next) => {
       periods: updated.periods.map((period) => formatPeriodDto(period, current)),
     });
   } catch (error) {
+    if (sendRedMonthClientError(res, error)) return;
     next(error);
   }
 });
@@ -300,6 +317,7 @@ adminRedMonthRouter.post("/red-month/years/:id/activate", async (req, res, next)
     const year = await activateRedMonthYear(String(req.params.id ?? ""));
     res.status(200).json({ year: formatYearDto(year) });
   } catch (error) {
+    if (sendRedMonthClientError(res, error)) return;
     next(error);
   }
 });
