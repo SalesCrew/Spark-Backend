@@ -1928,6 +1928,8 @@ test("kuehler scope preserves existing availability fields on module saves", asy
     const createModuleRes = await request(app).post("/admin/modules/kuehler").send({
       name: `Kuehler ${uniq}`,
       description: "",
+      // The answer options differ from the saved question: an explicit in-place edit.
+      questionEditDecisions: { [questionId]: "edit" },
       questions: [
         {
           id: questionId,
@@ -1953,6 +1955,7 @@ test("kuehler scope preserves existing availability fields on module saves", asy
       mutationToken: randomUUID(),
       name: `Kuehler ${uniq} edited`,
       description: "edited",
+      questionEditDecisions: { [questionId]: "edit" },
       questions: [
         {
           id: questionId,

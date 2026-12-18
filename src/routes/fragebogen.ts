@@ -60,6 +60,21 @@ import { filterFragebogenModuleLinksByActiveModuleIds } from "../lib/fragebogen-
 import { readModuleCatalogState } from "../lib/module-catalog-state.js";
 import { modelDatabase } from "../lib/praemien-workspace.js";
 import { createModuleCatalogStateRouter } from "./module-catalog-state.js";
+import {
+  campaignUsageState,
+  planQuestionForks,
+  QuestionEditDecisionRequiredError,
+  questionEditDecisionsSchema,
+  remapRuleReferences,
+  transitiveRuleDependents,
+  viennaToday,
+  type QuestionEditConflict,
+  type QuestionEditContext,
+  type QuestionEditDecisions,
+  type QuestionForkPlan,
+  type QuestionUsageFragebogen,
+  type QuestionUsageModule,
+} from "../lib/question-edit-decisions.js";
 
 const adminFragebogenRouter = Router();
 adminFragebogenRouter.use(requireAuth(["admin", "kunde"]));
@@ -205,6 +220,7 @@ const moduleSchema = z
     revision: z.number().int().positive().optional(),
     catalogInactive: z.boolean().optional(),
     mutationToken: z.string().uuid().optional(),
+    questionEditDecisions: questionEditDecisionsSchema.optional(),
   })
   .strict();
 
@@ -224,6 +240,7 @@ const fragebogenSchema = z
     createdAt: z.string().optional(),
     updatedAt: z.string().datetime().optional(),
     moduleRemovalConfirmed: z.boolean().optional(),
+    questionEditDecisions: questionEditDecisionsSchema.optional(),
   })
   .strict();
 
@@ -280,6 +297,7 @@ function moduleSavePayloadHash(scope: Scope, moduleId: string, input: UiModule):
       description: input.description,
       questions: input.questions,
       sectionKeywords: input.sectionKeywords,
+      questionEditDecisions: input.questionEditDecisions ?? null,
     }))
     .digest("hex");
 }
@@ -739,6 +757,281 @@ function areStringArraysEqual(left: string[], right: string[]): boolean {
   return true;
 }
 
+/**
+ * The flag values a save would actually store (see upsertQuestionGraphTx): omitted flags keep
+ * the saved value, and flags that do not apply to the question type are stored as off.
+ */
+function withStoredQuestionFlags(question: UiQuestion, saved: UiQuestion): UiQuestion {
+  const redSurvey = question.type === "yesno"
+    ? (question.redSurvey === undefined ? saved.redSurvey ?? false : question.redSurvey ?? false)
+    : false;
+  const singleChoiceAvailability = question.type === "single"
+    ? (question.singleChoiceAvailability === undefined ? saved.singleChoiceAvailability ?? false : question.singleChoiceAvailability ?? false)
+    : false;
+  const singleChoiceAvailabilityType = question.type === "single" && singleChoiceAvailability === true
+    ? (question.singleChoiceAvailabilityType === undefined ? saved.singleChoiceAvailabilityType ?? null : question.singleChoiceAvailabilityType)
+    : null;
+  return { ...question, redSurvey, singleChoiceAvailability, singleChoiceAvailabilityType };
+}
+
+function questionChangeKeys(previous: UiQuestion, next: UiQuestion, includeChains = false): string[] {
+  const before = questionGraphSnapshotForComparison(withStoredQuestionFlags(previous, previous)) as Record<string, unknown>;
+  const after = questionGraphSnapshotForComparison(withStoredQuestionFlags(next, previous)) as Record<string, unknown>;
+  const keys = Object.keys(after).filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
+  if (
+    includeChains
+    && !areStringArraysEqual(normalizeChainsForComparison(previous.chains), normalizeChainsForComparison(next.chains))
+  ) {
+    keys.push("chains");
+  }
+  return keys;
+}
+
+const QUESTION_USAGE_SCOPES: Scope[] = ["main", "kuehler", "mhd", "durcharbeit"];
+
+async function attachCampaignUsage(
+  dbLike: DbLike,
+  forms: Array<Omit<QuestionUsageFragebogen, "campaigns">>,
+): Promise<Map<string, QuestionUsageFragebogen>> {
+  const ids = Array.from(new Set(forms.map((form) => form.id)));
+  const rows = ids.length === 0
+    ? []
+    : await dbLike
+        .select({
+          name: campaigns.name,
+          status: campaigns.status,
+          scheduleType: campaigns.scheduleType,
+          startDate: campaigns.startDate,
+          endDate: campaigns.endDate,
+          currentFragebogenId: campaigns.currentFragebogenId,
+        })
+        .from(campaigns)
+        .where(and(inArray(campaigns.currentFragebogenId, ids), eq(campaigns.isDeleted, false)));
+  const today = viennaToday(new Date());
+  const byForm = new Map<string, QuestionUsageFragebogen["campaigns"]>();
+  for (const row of rows) {
+    if (!row.currentFragebogenId) continue;
+    const startDate = row.startDate ? String(row.startDate).slice(0, 10) : null;
+    const endDate = row.endDate ? String(row.endDate).slice(0, 10) : null;
+    const scheduleType = String(row.scheduleType) === "scheduled" ? "scheduled" : "always";
+    const state = campaignUsageState({ status: String(row.status), scheduleType, startDate, endDate }, today);
+    if (state === "inactive") continue;
+    const list = byForm.get(row.currentFragebogenId) ?? [];
+    list.push({ name: row.name, state, scheduleType, startDate, endDate });
+    byForm.set(row.currentFragebogenId, list);
+  }
+  return new Map(forms.map((form) => [form.id, {
+    ...form,
+    campaigns: (byForm.get(form.id) ?? []).sort((left, right) =>
+      (left.state === right.state ? 0 : left.state === "active" ? -1 : 1) || left.name.localeCompare(right.name, "de")),
+  }]));
+}
+
+/** Where saved questions are used: modules (with their questionnaires) and questionnaires as Spezialfrage. */
+async function loadQuestionUsage(
+  dbLike: DbLike,
+  questionIds: string[],
+): Promise<Map<string, { modules: QuestionUsageModule[]; spezialIn: QuestionUsageFragebogen[] }>> {
+  const ids = Array.from(new Set(questionIds.filter(isUuid)));
+  const moduleRows: Array<{ questionId: string; moduleId: string; name: string; scope: Scope; sectionKeywords: string[] }> = [];
+  const formsByModuleId = new Map<string, string[]>();
+  const spezialRows: Array<{ questionId: string; fragebogenId: string }> = [];
+  const formMeta = new Map<string, Omit<QuestionUsageFragebogen, "campaigns">>();
+  if (ids.length > 0) {
+    for (const scope of QUESTION_USAGE_SCOPES) {
+      const cfg = pickScopeConfig(scope);
+      const link = cfg.linkTable as typeof moduleMainQuestion;
+      const moduleTable = cfg.moduleTable as typeof moduleMain;
+      const fbLink = cfg.fbModuleLink as typeof fragebogenMainModule;
+      const fbTable = cfg.fbTable as typeof fragebogenMain;
+      const spezialLink = cfg.spezialLink as typeof fragebogenMainSpezialQuestion;
+      const linkedModules = await dbLike
+        .select({
+          questionId: link.questionId,
+          moduleId: moduleTable.id,
+          name: moduleTable.name,
+          ...(scope === "main" ? { sectionKeywords: moduleMain.sectionKeywords } : {}),
+        })
+        .from(link)
+        .innerJoin(moduleTable, eq(moduleTable.id, link.moduleId))
+        .where(and(inArray(link.questionId, ids), eq(link.isDeleted, false), eq(moduleTable.isDeleted, false)));
+      for (const row of linkedModules as Array<{ questionId: string; moduleId: string; name: string; sectionKeywords?: string[] | null }>) {
+        moduleRows.push({
+          questionId: row.questionId,
+          moduleId: row.moduleId,
+          name: row.name,
+          scope,
+          sectionKeywords: Array.isArray(row.sectionKeywords) ? row.sectionKeywords.map(String) : [],
+        });
+      }
+      const moduleIds = Array.from(new Set(linkedModules.map((row) => row.moduleId)));
+      if (moduleIds.length > 0) {
+        const formRows = await dbLike
+          .select({ moduleId: fbLink.moduleId, id: fbTable.id, name: fbTable.name, status: fbTable.status })
+          .from(fbLink)
+          .innerJoin(fbTable, eq(fbTable.id, fbLink.fragebogenId))
+          .where(and(inArray(fbLink.moduleId, moduleIds), eq(fbLink.isDeleted, false), eq(fbTable.isDeleted, false)));
+        for (const row of formRows) {
+          formMeta.set(row.id, { id: row.id, name: row.name, scope, status: String(row.status) });
+          const list = formsByModuleId.get(row.moduleId) ?? [];
+          if (!list.includes(row.id)) list.push(row.id);
+          formsByModuleId.set(row.moduleId, list);
+        }
+      }
+      const spezialForms = await dbLike
+        .select({ questionId: spezialLink.questionId, id: fbTable.id, name: fbTable.name, status: fbTable.status })
+        .from(spezialLink)
+        .innerJoin(fbTable, eq(fbTable.id, spezialLink.fragebogenId))
+        .where(and(inArray(spezialLink.questionId, ids), eq(spezialLink.isDeleted, false), eq(fbTable.isDeleted, false)));
+      for (const row of spezialForms) {
+        formMeta.set(row.id, { id: row.id, name: row.name, scope, status: String(row.status) });
+        spezialRows.push({ questionId: row.questionId, fragebogenId: row.id });
+      }
+    }
+  }
+  const forms = await attachCampaignUsage(dbLike, Array.from(formMeta.values()));
+  const byName = (left: { name: string }, right: { name: string }) => left.name.localeCompare(right.name, "de");
+  const result = new Map<string, { modules: QuestionUsageModule[]; spezialIn: QuestionUsageFragebogen[] }>();
+  for (const id of ids) {
+    const modules = moduleRows
+      .filter((row) => row.questionId === id)
+      .map((row) => ({
+        id: row.moduleId,
+        name: row.name,
+        scope: row.scope,
+        sectionKeywords: row.sectionKeywords,
+        fragebogen: (formsByModuleId.get(row.moduleId) ?? [])
+          .map((formId) => forms.get(formId))
+          .filter((form): form is QuestionUsageFragebogen => Boolean(form))
+          .sort(byName),
+      }))
+      .sort(byName);
+    const spezialIn = spezialRows
+      .filter((row) => row.questionId === id)
+      .map((row) => forms.get(row.fragebogenId))
+      .filter((form): form is QuestionUsageFragebogen => Boolean(form))
+      .sort(byName);
+    result.set(id, { modules, spezialIn });
+  }
+  return result;
+}
+
+async function loadFormsUsageForModule(dbLike: DbLike, scope: Scope, moduleId: string): Promise<QuestionUsageFragebogen[]> {
+  const cfg = pickScopeConfig(scope);
+  const fbLink = cfg.fbModuleLink as typeof fragebogenMainModule;
+  const fbTable = cfg.fbTable as typeof fragebogenMain;
+  const rows = await dbLike
+    .select({ id: fbTable.id, name: fbTable.name, status: fbTable.status })
+    .from(fbLink)
+    .innerJoin(fbTable, eq(fbTable.id, fbLink.fragebogenId))
+    .where(and(eq(fbLink.moduleId, moduleId), eq(fbLink.isDeleted, false), eq(fbTable.isDeleted, false)));
+  const forms = await attachCampaignUsage(dbLike, rows.map((row) => ({ id: row.id, name: row.name, scope, status: String(row.status) })));
+  return Array.from(forms.values()).sort((left, right) => left.name.localeCompare(right.name, "de"));
+}
+
+async function loadFormUsageForFragebogen(dbLike: DbLike, scope: Scope, fragebogenId: string): Promise<QuestionUsageFragebogen[]> {
+  const cfg = pickScopeConfig(scope);
+  const fbTable = cfg.fbTable as typeof fragebogenMain;
+  const rows = await dbLike
+    .select({ id: fbTable.id, name: fbTable.name, status: fbTable.status })
+    .from(fbTable)
+    .where(and(eq(fbTable.id, fragebogenId), eq(fbTable.isDeleted, false)));
+  const forms = await attachCampaignUsage(dbLike, rows.map((row) => ({ id: row.id, name: row.name, scope, status: String(row.status) })));
+  return Array.from(forms.values());
+}
+
+type QuestionEditAssessment = {
+  plan: QuestionForkPlan;
+  previousById: Map<string, UiQuestion>;
+};
+
+/**
+ * Every edit of an already saved question needs an explicit choice (new question vs. edit
+ * everywhere). Throws QuestionEditDecisionRequiredError with where-used details when a
+ * choice is missing. Read-only; call before any write.
+ */
+async function assessQuestionEdits(
+  dbLike: DbLike,
+  input: {
+    kind: "module" | "fragebogen";
+    scope: Scope;
+    ownerId: string | null;
+    ownerName: string;
+    questions: UiQuestion[];
+    decisions: QuestionEditDecisions | undefined;
+  },
+): Promise<QuestionEditAssessment> {
+  const ids = Array.from(new Set(input.questions.map((question) => question.id).filter((id): id is string => isUuid(id))));
+  const previousById = ids.length === 0
+    ? new Map<string, UiQuestion>()
+    : input.kind === "module"
+      ? await fetchQuestionsByIds(dbLike, ids, input.scope)
+      : await fetchSharedSpezialfragenByIds(dbLike, ids, input.scope);
+  const edited: Array<{ id: string; previous: UiQuestion; next: UiQuestion; changes: string[] }> = [];
+  for (const question of input.questions) {
+    if (!question.id) continue;
+    const previous = previousById.get(question.id);
+    if (!previous) continue;
+    const next = input.kind === "module"
+      ? normalizeSingleChoiceAvailabilityForScope(question, input.scope, previous)
+      : question;
+    const changes = questionChangeKeys(previous, next, input.kind === "fragebogen");
+    if (changes.length === 0) continue;
+    edited.push({ id: question.id, previous, next, changes });
+  }
+  const plan = planQuestionForks(
+    edited.map((entry) => entry.id),
+    input.questions,
+    input.decisions,
+    new Set(previousById.keys()),
+  );
+  if (plan.missingIds.length === 0) return { plan, previousById };
+
+  const usage = await loadQuestionUsage(dbLike, edited.map((entry) => entry.id));
+  const context: QuestionEditContext = {
+    kind: input.kind,
+    scope: input.scope,
+    id: input.ownerId,
+    name: input.ownerName,
+    fragebogen: input.ownerId
+      ? input.kind === "module"
+        ? await loadFormsUsageForModule(dbLike, input.scope, input.ownerId)
+        : await loadFormUsageForFragebogen(dbLike, input.scope, input.ownerId)
+      : [],
+  };
+  const textById = new Map(input.questions.map((question) => [question.id ?? "", question.text]));
+  const conflicts: QuestionEditConflict[] = edited.map((entry) => {
+    const where = usage.get(entry.id) ?? { modules: [], spezialIn: [] };
+    return {
+      id: entry.id,
+      textBefore: entry.previous.text,
+      textAfter: entry.next.text,
+      changes: entry.changes,
+      otherModules: where.modules.filter((module) => !(input.kind === "module" && module.id === input.ownerId)),
+      otherSpezialIn: where.spezialIn.filter((form) => !(input.kind === "fragebogen" && form.id === input.ownerId)),
+      ruleDependents: transitiveRuleDependents(entry.id, input.questions)
+        .filter((id) => previousById.has(id))
+        .map((id) => ({ id, text: textById.get(id) ?? "" })),
+    };
+  });
+  throw new QuestionEditDecisionRequiredError(context, conflicts);
+}
+
+/** Input for saving an edited question as a new question; keeps flags the editor may not send. */
+function forkedQuestionInput(source: UiQuestion, previous: UiQuestion | null | undefined): UiQuestion {
+  return {
+    ...source,
+    id: undefined,
+    redSurvey: source.redSurvey !== undefined ? source.redSurvey : previous?.redSurvey ?? undefined,
+    singleChoiceAvailability: source.singleChoiceAvailability !== undefined
+      ? source.singleChoiceAvailability
+      : previous?.singleChoiceAvailability ?? undefined,
+    singleChoiceAvailabilityType: source.singleChoiceAvailabilityType !== undefined
+      ? source.singleChoiceAvailabilityType
+      : previous?.singleChoiceAvailabilityType ?? undefined,
+  };
+}
+
 async function insertQuestionAnswerHistoryTx(
   tx: DbTx,
   input: {
@@ -1039,10 +1332,17 @@ async function saveSharedSpezialfragenTx(
   tx: DbTx,
   scope: Scope,
   fragebogenId: string,
-  spezialfragen: UiQuestion[],
+  incomingSpezialfragen: UiQuestion[],
+  forkIds: ReadonlySet<string> = new Set(),
 ) {
   const now = new Date();
   const linkTable = pickScopeConfig(scope).spezialLink as typeof fragebogenMainSpezialQuestion;
+  // "Als neue Frage": the edited Spezialfrage gets a new ID in this questionnaire only.
+  const forkIdMap = new Map(Array.from(forkIds).map((id) => [id, randomUUID()]));
+  const spezialfragen = forkIdMap.size === 0
+    ? incomingSpezialfragen
+    : incomingSpezialfragen.map((question) =>
+        remapRuleReferences({ ...question, id: question.id ? forkIdMap.get(question.id) ?? question.id : question.id }, forkIdMap));
   const parsedQuestions = spezialfragen.map((spezial) => {
     const parsed = questionSchema.parse(spezial);
     validateQuestionDomain(parsed);
@@ -2212,6 +2512,14 @@ adminFragebogenRouter.post("/modules/:scope", async (req, res, next) => {
     const affectedQuestionIds: string[] = [];
     const moduleId = await db.transaction(async (tx) => {
       const cfg = pickScopeConfig(scope);
+      const assessment = await assessQuestionEdits(tx, {
+        kind: "module",
+        scope,
+        ownerId: null,
+        ownerName: payload.name,
+        questions: payload.questions,
+        decisions: payload.questionEditDecisions,
+      });
       const [created] = await tx
         .insert(cfg.moduleTable as typeof moduleMain)
         .values({
@@ -2237,36 +2545,40 @@ adminFragebogenRouter.post("/modules/:scope", async (req, res, next) => {
       const questionIdMap = new Map<string, string>();
       const savedQuestionRows: Array<{ sourceQuestion: UiQuestion; persistedQuestionId: string }> = [];
       const questionChainInputs: Array<{ questionId: string; chains?: string[] }> = [];
-      const existingQuestionIds = payload.questions
-        .map((question) => question.id)
-        .filter((questionId): questionId is string => isUuid(questionId));
-      const previousQuestionsById =
-        existingQuestionIds.length > 0
-          ? await fetchQuestionsByIds(tx, existingQuestionIds, scope)
-          : new Map<string, UiQuestion>();
+      const previousQuestionsById = assessment.previousById;
       for (const question of payload.questions) {
         const previousQuestion =
           question.id && isUuid(question.id) ? previousQuestionsById.get(question.id) ?? null : null;
-        const scopedQuestion = normalizeSingleChoiceAvailabilityForScope(
-          { ...question, rules: [] },
-          scope,
-          previousQuestion,
-        );
-        const saved = await upsertQuestionGraphTx(tx, scopedQuestion, scope);
-        if (saved.id) {
-          questionIds.push(saved.id);
-          if (needsIppRecalcForQuestionChange(previousQuestion, scopedQuestion)) {
+        const sourceQuestion = normalizeSingleChoiceAvailabilityForScope(question, scope, previousQuestion);
+        const graphQuestion = { ...sourceQuestion, rules: [] };
+        const forkThis = Boolean(question.id && assessment.plan.forkIds.has(question.id));
+        let persistedQuestionId: string;
+        if (previousQuestion && !forkThis && !needsQuestionGraphUpdate(previousQuestion, sourceQuestion)) {
+          // Reused, unchanged question: link it as it is and leave the shared question untouched.
+          persistedQuestionId = previousQuestion.id ?? question.id!;
+        } else {
+          const saved = forkThis
+            ? await upsertQuestionGraphTx(tx, forkedQuestionInput(graphQuestion, previousQuestion), scope, {
+                previousQuestion: null,
+                hydrate: false,
+                persistRules: false,
+              })
+            : await upsertQuestionGraphTx(tx, graphQuestion, scope);
+          if (!saved.id) continue;
+          persistedQuestionId = saved.id;
+          if (needsIppRecalcForQuestionChange(forkThis ? null : previousQuestion, sourceQuestion)) {
             affectedQuestionIds.push(saved.id);
           }
-          if (question.id) {
-            questionIdMap.set(question.id, saved.id);
-          }
-          questionIdMap.set(saved.id, saved.id);
-          savedQuestionRows.push({ sourceQuestion: scopedQuestion, persistedQuestionId: saved.id });
-          questionChainInputs.push(
-            scopedQuestion.chains ? { questionId: saved.id, chains: scopedQuestion.chains } : { questionId: saved.id },
-          );
+          savedQuestionRows.push({ sourceQuestion, persistedQuestionId: saved.id });
         }
+        questionIds.push(persistedQuestionId);
+        if (question.id) {
+          questionIdMap.set(question.id, persistedQuestionId);
+        }
+        questionIdMap.set(persistedQuestionId, persistedQuestionId);
+        questionChainInputs.push(
+          sourceQuestion.chains ? { questionId: persistedQuestionId, chains: sourceQuestion.chains } : { questionId: persistedQuestionId },
+        );
       }
       const questionOrderById = new Map<string, number>(questionIds.map((questionId, orderIndex) => [questionId, orderIndex]));
       for (const savedQuestionRow of savedQuestionRows) {
@@ -2311,6 +2623,10 @@ adminFragebogenRouter.post("/modules/:scope", async (req, res, next) => {
     const [module] = await fetchModulesUi(scope, [moduleId]);
     res.status(201).json({ module });
   } catch (error) {
+    if (error instanceof QuestionEditDecisionRequiredError) {
+      res.status(409).json(error.toResponseBody());
+      return;
+    }
     next(error);
   }
 });
@@ -2378,6 +2694,25 @@ adminFragebogenRouter.patch("/modules/:scope/:id", async (req, res, next) => {
     const mutationToken = parsed.data.mutationToken;
     const payloadHash = moduleSavePayloadHash(scope, req.params.id, parsed.data);
     const now = new Date();
+
+    // Ask before anything is registered or written: every edit of a saved question needs
+    // an explicit choice. The transaction below checks again against the locked state.
+    try {
+      await assessQuestionEdits(db, {
+        kind: "module",
+        scope,
+        ownerId: req.params.id,
+        ownerName: parsed.data.name,
+        questions: parsed.data.questions,
+        decisions: parsed.data.questionEditDecisions,
+      });
+    } catch (error) {
+      if (error instanceof QuestionEditDecisionRequiredError) {
+        res.status(409).json(error.toResponseBody());
+        return;
+      }
+      throw error;
+    }
 
     const [registeredMutation] = await db
       .insert(moduleSaveMutations)
@@ -2453,6 +2788,14 @@ adminFragebogenRouter.patch("/modules/:scope/:id", async (req, res, next) => {
       if (existing.revision !== parsed.data.revision) {
         throw new ModuleSaveConflictError();
       }
+      const assessment = await assessQuestionEdits(tx, {
+        kind: "module",
+        scope,
+        ownerId: req.params.id,
+        ownerName: parsed.data.name,
+        questions: parsed.data.questions,
+        decisions: parsed.data.questionEditDecisions,
+      });
 
       const [updatedModule] = await tx
         .update(cfg.moduleTable as typeof moduleMain)
@@ -2551,9 +2894,26 @@ adminFragebogenRouter.patch("/modules/:scope/:id", async (req, res, next) => {
         );
         const graphQuestion = { ...sourceQuestion, rules: [] };
         const shouldPersistQuestion = needsQuestionGraphUpdate(previousQuestion, sourceQuestion);
+        const forkThis = Boolean(question.id && assessment.plan.forkIds.has(question.id));
         let persistedQuestionId: string;
 
-        if (shouldPersistQuestion) {
+        if (forkThis) {
+          // "Als neue Frage": the edited version replaces the original only in this module.
+          const saved = await upsertQuestionGraphTx(tx, forkedQuestionInput(graphQuestion, previousQuestion), scope, {
+            previousQuestion: null,
+            hydrate: false,
+            persistRules: false,
+          });
+          if (!saved.id) continue;
+          persistedQuestionId = saved.id;
+          if (needsIppRecalcForQuestionChange(null, sourceQuestion)) {
+            affectedQuestionIds.push(saved.id);
+          }
+          savedQuestionRowsById.set(saved.id, {
+            sourceQuestion,
+            persistedQuestionId: saved.id,
+          });
+        } else if (shouldPersistQuestion) {
           const saved = await upsertQuestionGraphTx(tx, graphQuestion, scope, {
             previousQuestion,
             hydrate: false,
@@ -2726,7 +3086,8 @@ adminFragebogenRouter.patch("/modules/:scope/:id", async (req, res, next) => {
           : error instanceof Error
             ? error.message
             : "Modul konnte nicht gespeichert werden.";
-      await markModuleSaveMutationFailed(mutationToken, code, message).catch((mutationError) => {
+      const failureCode = error instanceof QuestionEditDecisionRequiredError ? error.code : code;
+      await markModuleSaveMutationFailed(mutationToken, failureCode, message).catch((mutationError) => {
         logger.error("module_save_mutation_failure_record_failed", {
           ...getRequestLogMeta(req),
           scope,
@@ -2734,6 +3095,10 @@ adminFragebogenRouter.patch("/modules/:scope/:id", async (req, res, next) => {
           error: serializeError(mutationError),
         });
       });
+      if (error instanceof QuestionEditDecisionRequiredError) {
+        res.status(409).json(error.toResponseBody());
+        return;
+      }
       if (error instanceof ModuleSaveConflictError || isBusy) {
         const [currentModule] = await fetchModulesUi(scope, [req.params.id]);
         res.status(409).json({ error: message, code, currentModule });
@@ -2914,6 +3279,14 @@ adminFragebogenRouter.post("/fragebogen/:scope", async (req, res, next) => {
     const fragebogenId = await db.transaction(async (tx) => {
       await validateModuleIdsExist(tx, scope, parsed.data.moduleIds);
       const cfg = pickScopeConfig(scope);
+      const spezialAssessment = await assessQuestionEdits(tx, {
+        kind: "fragebogen",
+        scope,
+        ownerId: null,
+        ownerName: parsed.data.name,
+        questions: parsed.data.spezialfragen,
+        decisions: parsed.data.questionEditDecisions,
+      });
 
       const [created] = await tx
         .insert(cfg.fbTable as typeof fragebogenMain)
@@ -2956,7 +3329,7 @@ adminFragebogenRouter.post("/fragebogen/:scope", async (req, res, next) => {
         );
       }
 
-      await saveSharedSpezialfragenTx(tx, scope, created.id, parsed.data.spezialfragen);
+      await saveSharedSpezialfragenTx(tx, scope, created.id, parsed.data.spezialfragen, spezialAssessment.plan.forkIds);
 
       return created.id;
     });
@@ -2964,6 +3337,10 @@ adminFragebogenRouter.post("/fragebogen/:scope", async (req, res, next) => {
     const [fragebogen] = await fetchFragebogenUi(scope, [fragebogenId]);
     res.status(201).json({ fragebogen });
   } catch (error) {
+    if (error instanceof QuestionEditDecisionRequiredError) {
+      res.status(409).json(error.toResponseBody());
+      return;
+    }
     if (error instanceof Error && error.message.includes("Modul")) {
       res.status(400).json({ error: error.message });
       return;
@@ -3009,6 +3386,14 @@ adminFragebogenRouter.patch("/fragebogen/:scope/:id", async (req, res, next) => 
         throw new FragebogenWriteConflict("fragebogen_module_removal_unconfirmed", "Die Modulzuordnung wurde nicht gespeichert. Bitte die Seite neu laden und Module gezielt entfernen.");
       }
       assignmentAudit = { before: currentLinks.map(link => link.moduleId), after: [...new Set(parsed.data.moduleIds)] };
+      const spezialAssessment = await assessQuestionEdits(tx, {
+        kind: "fragebogen",
+        scope,
+        ownerId: req.params.id,
+        ownerName: parsed.data.name,
+        questions: parsed.data.spezialfragen,
+        decisions: parsed.data.questionEditDecisions,
+      });
 
       await tx
         .update(cfg.fbTable as typeof fragebogenMain)
@@ -3074,7 +3459,7 @@ adminFragebogenRouter.patch("/fragebogen/:scope/:id", async (req, res, next) => 
         }
       }
 
-      await saveSharedSpezialfragenTx(tx, scope, req.params.id, parsed.data.spezialfragen);
+      await saveSharedSpezialfragenTx(tx, scope, req.params.id, parsed.data.spezialfragen, spezialAssessment.plan.forkIds);
     });
 
     logAction("info", "fragebogen_module_assignments_saved", { req, action: "fragebogen_modules", result: "success", statusCode: 200,
@@ -3086,6 +3471,10 @@ adminFragebogenRouter.patch("/fragebogen/:scope/:id", async (req, res, next) => 
     }
     res.status(200).json({ fragebogen });
   } catch (error) {
+    if (error instanceof QuestionEditDecisionRequiredError) {
+      res.status(409).json(error.toResponseBody());
+      return;
+    }
     if (error instanceof FragebogenWriteConflict) {
       res.status(409).json({ error: error.message, code: error.code });
       return;

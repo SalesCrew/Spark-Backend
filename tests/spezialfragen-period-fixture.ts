@@ -13,6 +13,7 @@ import * as persistence from '../src/lib/spezialfragen-persistence.js';
 import * as deepCopy from '../src/lib/fragebogen-deep-copy.js';
 import * as moduleLinks from '../src/lib/fragebogen-module-links.js';
 import * as moduleCatalog from '../src/lib/module-catalog-state.js';
+import * as questionEditDecisions from '../src/lib/question-edit-decisions.js';
 import * as sessionSync from '../src/lib/spezialfragen-session-sync.js';
 import * as answerValidation from '../src/lib/visit-session-answer-validation.js';
 import { modelDatabase } from '../src/lib/praemien-workspace.js';
@@ -93,7 +94,7 @@ export async function spezialfragenPeriodFixture(initialTime?: Date, withCampaig
     ...await replacementsFor('../src/routes/fragebogen.ts'),
     '../lib/kunde-access.js': { requireKundeAdminPermission: pass }, '../lib/spezialfragen-persistence.js': persistence,
     '../lib/fragebogen-deep-copy.js': deepCopy, '../lib/fragebogen-module-links.js': moduleLinks,
-    '../lib/module-catalog-state.js': moduleCatalog,
+    '../lib/module-catalog-state.js': moduleCatalog, '../lib/question-edit-decisions.js': questionEditDecisions,
     '../lib/praemien-workspace.js': { modelDatabase }, './module-catalog-state.js': { createModuleCatalogStateRouter: () => express.Router() },
   }, Clock as typeof Date);
   const visits = await isolatedModule<typeof import('../src/routes/gm-visit-sessions.js')>(new URL('../src/routes/gm-visit-sessions.ts', import.meta.url), {
