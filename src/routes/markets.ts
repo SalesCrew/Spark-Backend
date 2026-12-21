@@ -10,6 +10,7 @@ import { aggregateHighVolumeLoad, logAction, logger, markErrorAsLogged, startAct
 import { requireAuth, type AuthedRequest } from "../middleware/auth.js";
 import { db } from "../lib/db.js";
 import { marketLinkStore } from "../lib/market-management-links.js";
+import { KUEHLER_UNIT_LOOKUP_MAX_IDS, lookupKuehlerUnitMarkets, parseKuehlerUnitLookupIds } from "../lib/kuehler-unit-lookup.js";
 import { createMarketManagementLinksRouter, marketManagementLinksErrorHandler } from "./market-management-links.js";
 import { toYmdInTimezone } from "../lib/day-session.js";
 import { selectEffectiveFlexCampaigns } from "../lib/flex-campaign-selection.js";
@@ -2950,6 +2951,20 @@ adminMarketsRouter.use((req, res, next) => {
 });
 
 adminMarketsRouter.use("/consolidations", createMarketManagementLinksRouter(marketLinkStore(db)));
+
+// Read-only: resolve cooler equipment numbers to the market that holds the cooler.
+adminMarketsRouter.post("/kuehler-units/lookup", async (req: AuthedRequest, res, next) => {
+  try {
+    const internalIds = parseKuehlerUnitLookupIds(req.body);
+    if (!internalIds) {
+      res.status(400).json({ error: `internalIds muss eine Liste mit höchstens ${KUEHLER_UNIT_LOOKUP_MAX_IDS} Equip.-Nummern sein.` });
+      return;
+    }
+    res.status(200).json({ units: await lookupKuehlerUnitMarkets(db, internalIds) });
+  } catch (err) {
+    next(err);
+  }
+});
 
 adminMarketsRouter.post("/import/preview", async (req: AuthedRequest, res, next) => {
   try {
