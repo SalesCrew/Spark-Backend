@@ -97,12 +97,14 @@ export async function spezialfragenPeriodFixture(initialTime?: Date, withCampaig
     '../lib/module-catalog-state.js': moduleCatalog, '../lib/question-edit-decisions.js': questionEditDecisions,
     '../lib/praemien-workspace.js': { modelDatabase }, './module-catalog-state.js': { createModuleCatalogStateRouter: () => express.Router() },
   }, Clock as typeof Date);
+  const redMonat = await isolatedModule<typeof import('../src/lib/red-monat.js')>(new URL('../src/lib/red-monat.ts', import.meta.url), { './red-month-calendar.js': { getCachedRedMonthCalendarConfig: () => null } });
   const visits = await isolatedModule<typeof import('../src/routes/gm-visit-sessions.js')>(new URL('../src/routes/gm-visit-sessions.ts', import.meta.url), {
     ...await replacementsFor('../src/routes/gm-visit-sessions.ts'), './fragebogen.js': authoring,
     '../lib/spezialfragen-session-sync.js': sessionSync, '../lib/visit-session-answer-validation.js': answerValidation,
     '../lib/day-session.js': { DEFAULT_TIMEZONE: 'Europe/Vienna', ensureGmSubmissionGate: async () => ({ ok: true }) },
     '../lib/visit-answer-reuse.js': withAnswerReuse ? answerReuse : { ...answerReuse, loadReusableSubmittedAnswers: async () => new Map() },
     '../lib/visit-quarter-recovery.js': quarterRecovery,
+    '../lib/red-monat.js': redMonat,
     '../lib/red-month-periods.js': {
       resolveCurrentRedPeriod: async (at: Date) => ({ start: new Date(at.getFullYear(), at.getMonth(), 1), end: new Date(at.getFullYear(), at.getMonth() + 1, 0) }),
       resolveRedPeriodForDate: async (at: Date) => ({ start: new Date(at.getFullYear(), at.getMonth(), 1), end: new Date(at.getFullYear(), at.getMonth() + 1, 0) }),

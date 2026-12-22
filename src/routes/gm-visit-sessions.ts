@@ -536,6 +536,15 @@ function extractConfiguredPhotoTagIds(config: Record<string, unknown>): string[]
   return normalizeUnique(config.tagIds.filter((id): id is string => typeof id === "string" && isUuid(id)));
 }
 
+function groupPhotoTagIds(rows: Array<{ photoId: string; tagId: string | null }>): Map<string, Set<string>> {
+  const result = new Map<string, Set<string>>();
+  for (const { photoId, tagId } of rows) {
+    if (!tagId) continue;
+    result.set(photoId, (result.get(photoId) ?? new Set<string>()).add(tagId));
+  }
+  return result;
+}
+
 async function loadPhotoTagMetaByIds(inputTagIds: string[]): Promise<Map<string, PhotoTagMeta>> {
   const tagIds = normalizeUnique(inputTagIds.filter((id) => isUuid(id)));
   if (tagIds.length === 0) return new Map();
@@ -4751,14 +4760,24 @@ gmVisitSessionsRouter.patch("/gm/visit-sessions/:sessionId/inherited-photos/tags
     const currentConfigByQuestionId = new Map(
       currentQuestions.map((row) => [row.questionId, (row.config ?? {}) as Record<string, unknown>]),
     );
-    const allRequestedTagIds = normalizeUnique(Array.from(requestedByPhotoId.values()).flat());
-    const availableTags = allRequestedTagIds.length === 0
+    // The page sends every tag of every earlier photo back. Tags that are already on a photo stay valid,
+    // even if the question no longer offers them; only tags that are new on the photo are checked.
+    const storedTagIdsByPhotoId = groupPhotoTagIds(await db
+      .select({ photoId: visitAnswerPhotoTags.visitAnswerPhotoId, tagId: visitAnswerPhotoTags.photoTagId })
+      .from(visitAnswerPhotoTags)
+      .where(and(inArray(visitAnswerPhotoTags.visitAnswerPhotoId, photoIds), eq(visitAnswerPhotoTags.isDeleted, false))));
+    const addedTagIdsByPhotoId = new Map(photoIds.map((photoId) => [
+      photoId,
+      (requestedByPhotoId.get(photoId) ?? []).filter((tagId) => !storedTagIdsByPhotoId.get(photoId)?.has(tagId)),
+    ]));
+    const allAddedTagIds = normalizeUnique(Array.from(addedTagIdsByPhotoId.values()).flat());
+    const availableTags = allAddedTagIds.length === 0
       ? []
       : await db
           .select({ id: photoTags.id, label: photoTags.label })
           .from(photoTags)
-          .where(and(inArray(photoTags.id, allRequestedTagIds), eq(photoTags.isDeleted, false)));
-    if (availableTags.length !== allRequestedTagIds.length) {
+          .where(and(inArray(photoTags.id, allAddedTagIds), eq(photoTags.isDeleted, false)));
+    if (availableTags.length !== allAddedTagIds.length) {
       res.status(400).json({ error: "Mindestens ein Foto-Tag ist nicht mehr verfügbar." });
       return;
     }
@@ -4770,8 +4789,8 @@ gmVisitSessionsRouter.patch("/gm/visit-sessions/:sessionId/inherited-photos/tags
         return;
       }
       const allowedTagIds = new Set(extractConfiguredPhotoTagIds(currentConfig));
-      const requestedTagIds = requestedByPhotoId.get(source.photoId) ?? [];
-      if (allowedTagIds.size > 0 && requestedTagIds.some((tagId) => !allowedTagIds.has(tagId))) {
+      const addedTagIds = addedTagIdsByPhotoId.get(source.photoId) ?? [];
+      if (allowedTagIds.size > 0 && addedTagIds.some((tagId) => !allowedTagIds.has(tagId))) {
         res.status(400).json({ error: "Die Tag-Auswahl passt nicht zur aktuellen Foto-Frage." });
         return;
       }
@@ -4780,14 +4799,20 @@ gmVisitSessionsRouter.patch("/gm/visit-sessions/:sessionId/inherited-photos/tags
     const now = new Date();
     await db.transaction(async (tx) => {
       await tx.execute(sql`select id from ${visitAnswerPhotos} where ${inArray(visitAnswerPhotos.id, photoIds)} for update`);
-      await tx
-        .update(visitAnswerPhotoTags)
-        .set({ isDeleted: true, deletedAt: now, updatedAt: now })
+      const currentTagRows = await tx
+        .select({
+          id: visitAnswerPhotoTags.id,
+          photoId: visitAnswerPhotoTags.visitAnswerPhotoId,
+          tagId: visitAnswerPhotoTags.photoTagId,
+          label: visitAnswerPhotoTags.photoTagLabelSnapshot,
+        })
+        .from(visitAnswerPhotoTags)
         .where(and(inArray(visitAnswerPhotoTags.visitAnswerPhotoId, photoIds), eq(visitAnswerPhotoTags.isDeleted, false)));
+      const currentTagIdsByPhotoId = groupPhotoTagIds(currentTagRows);
       const insertRows = sourceRows.flatMap((source) =>
-        (requestedByPhotoId.get(source.photoId) ?? []).flatMap((tagId) => {
+        (addedTagIdsByPhotoId.get(source.photoId) ?? []).flatMap((tagId) => {
           const label = tagById.get(tagId);
-          return label
+          return label && !currentTagIdsByPhotoId.get(source.photoId)?.has(tagId)
             ? [{
                 visitAnswerPhotoId: source.photoId,
                 photoTagId: tagId,
@@ -4800,6 +4825,18 @@ gmVisitSessionsRouter.patch("/gm/visit-sessions/:sessionId/inherited-photos/tags
             : [];
         }),
       );
+      // A photo holds each label once: a recreated tag with the same label takes the place of the old one.
+      const removedRowIds = currentTagRows
+        .filter((row) =>
+          (row.tagId && !requestedByPhotoId.get(row.photoId)?.includes(row.tagId))
+          || insertRows.some((added) => added.visitAnswerPhotoId === row.photoId && added.photoTagLabelSnapshot === row.label))
+        .map((row) => row.id);
+      if (removedRowIds.length > 0) {
+        await tx
+          .update(visitAnswerPhotoTags)
+          .set({ isDeleted: true, deletedAt: now, updatedAt: now })
+          .where(inArray(visitAnswerPhotoTags.id, removedRowIds));
+      }
       if (insertRows.length > 0) await tx.insert(visitAnswerPhotoTags).values(insertRows);
 
       const sourceAnswerById = new Map(sourceRows.map((source) => [source.sourceAnswerId, source]));
