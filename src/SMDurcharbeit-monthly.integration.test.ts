@@ -267,6 +267,15 @@ test("monthly SMDurcharbeit uses actual routes, immutable physical visits and is
       await sm("get", `${timePath}/${randomUUID()}/history`).expect(404);
       await request(f.app).get(historyPath).auth("synthetic-gm", { type: "bearer" }).expect(403);
       assert.deepEqual(await f.database.select().from(f.schema.smSMDurcharbeitTimeRevisions), timesBeforeReads, "Loading time history does not change revisions");
+      const dashboardVisits = async (day: string) => (await admin("get", `/admin/sm-dashboard?from=${day}&to=${day}&SMDurcharbeitCatalogScope=SMDurcharbeit&marketId=${specialId}`).expect(200)).body.summary.completedVisits;
+      assert.equal(await dashboardVisits("2026-10-09"), 2); assert.equal(await dashboardVisits("2026-10-08"), 0);
+      const corrected = timesBeforeReads.find(row => row.visitId === firstVisit && row.isCurrent)!;
+      const moveCorrectedTime = (startedAt: Date, completedAt: Date) => f.database.update(f.schema.smSMDurcharbeitTimeRevisions).set({ startedAt, completedAt }).where(eq(f.schema.smSMDurcharbeitTimeRevisions.id, corrected.id));
+      const dayMs = 86_400_000;
+      await moveCorrectedTime(new Date(corrected.startedAt.getTime() - dayMs), new Date(corrected.completedAt.getTime() - dayMs));
+      assert.equal(await dashboardVisits("2026-10-08"), 1, "The dashboard follows the corrected visit day");
+      assert.equal(await dashboardVisits("2026-10-09"), 1);
+      await moveCorrectedTime(corrected.startedAt, corrected.completedAt);
       const removeInput = { expectedRevision: 1, kind: "deletion", requestedStartedAt: null, requestedCompletedAt: null, reason: "Synthetic time only deletion", clientRequestToken: randomUUID() };
       const remove = (await sm("post", `${timePath}/${followUp}/requests`).send(removeInput).expect(201)).body.request;
       await admin("post", `${adminTime}/requests/${remove.id}/approve`).send({}).expect(200);

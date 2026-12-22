@@ -21,7 +21,7 @@ test("phone metric reads bind the owner and Vienna bounds, and exclude unfinishe
     queries.push(dialect.sqlToQuery(query));
     return [];
   }) as unknown as typeof db.execute };
-  await loadSmDashboardRows({ from: "2026-08-31", to: "2026-08-31", smUserId: owner }, executor);
+  await loadSmDashboardRows({ from: "2026-08-31", to: "2026-08-31", smUserId: owner }, executor, false, "submitted");
   assert.equal(queries.length, 2, "phone read must never load the admin filter directory");
   for (const query of queries) {
     assert.match(query.sql, /s\.status = 'submitted'/);
@@ -65,6 +65,10 @@ test("home read is one read-only consistent snapshot; count uses effective owner
   assert.equal(result?.visits.withoutOos, 1);
   assert.equal(result?.visits.completed, 1);
   assert.equal(queries.length, 3);
+  for (const query of queries.slice(1)) {
+    assert.match(query.sql, /s\.submitted_at >=/, "the phone keeps counting what was sent today");
+    assert.doesNotMatch(query.sql, /s\.visit_started_at/);
+  }
   const count = queries[0];
   assert.match(count.sql, /a\.is_deleted = false/);
   assert.match(count.sql, /a\.status <> 'cancelled'/);

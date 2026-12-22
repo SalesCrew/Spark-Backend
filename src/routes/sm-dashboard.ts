@@ -119,14 +119,35 @@ function toOosRow(row: OosDbRow): SmDashboardOosRow | null {
   };
 }
 
-function scopeConditions(input: z.infer<typeof querySchema>): SQL[] {
+/**
+ * "visit": the day the visit took place. Same order as the visit list and the photo archive:
+ * corrected monthly time, recorded start, planned day, then the submit time as last resort.
+ * "submitted": the moment of sending; only the phone's "done today" overview uses it.
+ */
+type SmDashboardDateBasis = "visit" | "submitted";
+
+const visitDay = sql`coalesce(
+  (select (r.started_at at time zone ${VIENNA_TIMEZONE})::date from sm_smdurcharbeit_visit_time_revisions r where r.visit_id = s.smdurcharbeit_visit_id and r.is_current = true),
+  (s.visit_started_at at time zone ${VIENNA_TIMEZONE})::date,
+  (select coalesce(planned.replacement_work_date, planned.original_work_date) from sm_assignments planned where planned.id = s.assignment_id),
+  (s.submitted_at at time zone ${VIENNA_TIMEZONE})::date)`;
+
+function periodConditions(input: { from: string; to: string }, basis: SmDashboardDateBasis): SQL[] {
+  return basis === "visit"
+    ? [sql`${visitDay} between ${input.from}::date and ${input.to}::date`]
+    : [
+      sql`s.submitted_at >= (${input.from}::date::timestamp at time zone ${VIENNA_TIMEZONE})`,
+      sql`s.submitted_at < (((${input.to}::date + 1)::timestamp) at time zone ${VIENNA_TIMEZONE})`,
+    ];
+}
+
+function scopeConditions(input: z.infer<typeof querySchema>, basis: SmDashboardDateBasis = "visit"): SQL[] {
   const conditions: SQL[] = [
     sql`s.status = 'submitted'`,
     sql`s.is_current = true`,
     sql`s.is_deleted = false`,
     sql`s.reporting_available_at is not null`,
-    sql`s.submitted_at >= (${input.from}::date::timestamp at time zone ${VIENNA_TIMEZONE})`,
-    sql`s.submitted_at < (((${input.to}::date + 1)::timestamp) at time zone ${VIENNA_TIMEZONE})`,
+    ...periodConditions(input, basis),
   ];
   if (input.region) conditions.push(sql`m.region = ${input.region}`);
   if (input.chain) conditions.push(sql`m.chain = ${input.chain}`);
@@ -141,8 +162,8 @@ function whereClause(conditions: SQL[]): SQL {
   return sql.join(conditions, sql` and `);
 }
 
-export async function loadSmDashboardRows(input: z.infer<typeof querySchema>, executor: Pick<typeof db, "execute"> = db, includeOverview = false) {
-  const scopedWhere = whereClause(scopeConditions(input));
+export async function loadSmDashboardRows(input: z.infer<typeof querySchema>, executor: Pick<typeof db, "execute"> = db, includeOverview = false, basis: SmDashboardDateBasis = "visit") {
+  const scopedWhere = whereClause(scopeConditions(input, basis));
   const [visitResult, oosResult, basicResult] = await Promise.all([
     executor.execute(sql<VisitDbRow>`
       select
@@ -362,7 +383,7 @@ export async function loadSmHomeDashboard(smUserId: string, date = currentVienna
         from users u
         where u.id = ${smUserId}::uuid and u.role = 'sm' and u.is_active = true and u.deleted_at is null
       `),
-      loadSmDashboardRows({ from: date, to: date, smUserId }, tx),
+      loadSmDashboardRows({ from: date, to: date, smUserId }, tx, false, "submitted"),
     ]);
     const person = people[0];
     if (!person) return null;
