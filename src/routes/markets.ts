@@ -11,6 +11,7 @@ import { requireAuth, type AuthedRequest } from "../middleware/auth.js";
 import { db } from "../lib/db.js";
 import { marketLinkStore } from "../lib/market-management-links.js";
 import { KUEHLER_UNIT_LOOKUP_MAX_IDS, lookupKuehlerUnitMarkets, parseKuehlerUnitLookupIds } from "../lib/kuehler-unit-lookup.js";
+import { describeKuehlerUnitConflict, kuehlerUnitConstraintLabel } from "../lib/kuehler-unit-conflict.js";
 import { createMarketManagementLinksRouter, marketManagementLinksErrorHandler } from "./market-management-links.js";
 import { toYmdInTimezone } from "../lib/day-session.js";
 import { selectEffectiveFlexCampaigns } from "../lib/flex-campaign-selection.js";
@@ -4464,14 +4465,9 @@ adminMarketsRouter.post("/import", async (req: AuthedRequest, res, next) => {
       });
       return;
     }
-    const kuehlerUnitUniqueViolation = getPgUniqueViolation(err);
-    if (
-      kuehlerUnitUniqueViolation?.constraint === "market_kuehler_units_internal_id_active_unique" ||
-      kuehlerUnitUniqueViolation?.constraint === "market_kuehler_units_technical_ident_no_active_unique"
-    ) {
-      const label = kuehlerUnitUniqueViolation.constraint === "market_kuehler_units_internal_id_active_unique"
-        ? "internal_id"
-        : "Tech. Ident. No.";
+    const kuehlerUnitConstraint = getPgConstraintName(getPgUniqueViolation(err));
+    const kuehlerUnitLabel = kuehlerUnitConstraintLabel(kuehlerUnitConstraint);
+    if (kuehlerUnitLabel) {
       logAction("warn", "market_import_kuehler_identity_conflict", {
         req,
         action: "market_import",
@@ -4480,11 +4476,11 @@ adminMarketsRouter.post("/import", async (req: AuthedRequest, res, next) => {
         requestClass: "client_error",
         startedAtNs,
         error: err,
-        details: { constraint: kuehlerUnitUniqueViolation.constraint },
+        details: { constraint: kuehlerUnitConstraint },
       });
       markErrorAsLogged(err);
       res.status(409).json({
-        error: `${label} ist bereits einem anderen aktiven Kühler zugeordnet. Es wurde nichts aus dieser Datei gespeichert.`,
+        error: `${kuehlerUnitLabel} ist bereits einem anderen aktiven Kühler zugeordnet. Es wurde nichts aus dieser Datei gespeichert.`,
         code: "market_import_kuehler_identity_conflict",
       });
       return;
@@ -4563,8 +4559,9 @@ adminMarketsRouter.get("/:id/kuehler-units", async (req: AuthedRequest, res, nex
 });
 
 adminMarketsRouter.post("/:id/kuehler-units", async (req: AuthedRequest, res, next) => {
+  const marketId = String(req.params.id ?? "");
+  const conflictInput: Parameters<typeof describeKuehlerUnitConflict>[2] = { marketId };
   try {
-    const marketId = String(req.params.id ?? "");
     if (!marketId) {
       res.status(400).json({ error: "Market id is required." });
       return;
@@ -4576,6 +4573,9 @@ adminMarketsRouter.post("/:id/kuehler-units", async (req: AuthedRequest, res, ne
     }
     const payload = parsed.data;
     const normalizedInternalId = normalizeIdentity(payload.kuehlerInternalId);
+    const normalizedTechnicalIdentNo = normalizeIdentity(payload.kuehlerTechnicalIdentNo);
+    conflictInput.internalId = normalizedInternalId;
+    conflictInput.technicalIdentNo = normalizedTechnicalIdentNo;
     const txResult = await db.transaction(async (tx) => {
       const [existingMarket] = await tx
         .select({
@@ -4598,6 +4598,7 @@ adminMarketsRouter.post("/:id/kuehler-units", async (req: AuthedRequest, res, ne
       if (existingMarket.marketType === "universum" && !promotionStammnr) {
         return { status: "missing_stammnr" as const };
       }
+      conflictInput.stammnr = promotionStammnr;
 
       const [createdUnit] = await tx
         .insert(marketKuehlerUnits)
@@ -4609,7 +4610,7 @@ adminMarketsRouter.post("/:id/kuehler-units", async (req: AuthedRequest, res, ne
           kuehlerBd: normalizeOptionalText(payload.kuehlerBd),
           kuehlerAnzahlKsAmStandort: payload.kuehlerAnzahlKsAmStandort ?? null,
           kuehlerSerialNumber: normalizeOptionalText(payload.kuehlerSerialNumber),
-          kuehlerTechnicalIdentNo: normalizeIdentity(payload.kuehlerTechnicalIdentNo),
+          kuehlerTechnicalIdentNo: normalizedTechnicalIdentNo,
           kuehlerModel: normalizeOptionalText(payload.kuehlerModel),
           importSourceFileName: payload.importSourceFileName,
           importedAt: payload.importedAt ? new Date(payload.importedAt) : new Date(),
@@ -4656,15 +4657,9 @@ adminMarketsRouter.post("/:id/kuehler-units", async (req: AuthedRequest, res, ne
 
     res.status(201).json({ unit: mapKuehlerUnitRow(txResult.unit) });
   } catch (err) {
-    const uniqueViolation = getPgUniqueViolation(err);
-    if (
-      uniqueViolation?.constraint === "market_kuehler_units_internal_id_active_unique" ||
-      uniqueViolation?.constraint === "market_kuehler_units_technical_ident_no_active_unique"
-    ) {
-      const label = uniqueViolation.constraint === "market_kuehler_units_internal_id_active_unique"
-        ? "internal_id"
-        : "Tech. Ident. No.";
-      res.status(409).json({ error: `Kühler konnte nicht angelegt werden: ${label} bereits vorhanden.` });
+    const conflict = await describeKuehlerUnitConflict(db, getPgConstraintName(getPgUniqueViolation(err)), conflictInput);
+    if (conflict) {
+      res.status(409).json({ error: conflict, code: "kuehler_unit_conflict" });
       return;
     }
     next(err);
@@ -4672,8 +4667,9 @@ adminMarketsRouter.post("/:id/kuehler-units", async (req: AuthedRequest, res, ne
 });
 
 adminMarketsRouter.patch("/:marketId/kuehler-units/:unitId", async (req: AuthedRequest, res, next) => {
+  const marketId = String(req.params.marketId ?? "");
+  const conflictInput: Parameters<typeof describeKuehlerUnitConflict>[2] = { marketId };
   try {
-    const marketId = String(req.params.marketId ?? "");
     const unitId = String(req.params.unitId ?? "");
     if (!marketId || !unitId) {
       res.status(400).json({ error: "Market id and unit id are required." });
@@ -4702,6 +4698,8 @@ adminMarketsRouter.patch("/:marketId/kuehler-units/:unitId", async (req: AuthedR
     }
 
     const payload = parsed.data;
+    conflictInput.internalId = normalizeIdentity(payload.kuehlerInternalId);
+    conflictInput.technicalIdentNo = normalizeIdentity(payload.kuehlerTechnicalIdentNo);
     const [updatedUnit] = await db
       .update(marketKuehlerUnits)
       .set({
@@ -4731,15 +4729,9 @@ adminMarketsRouter.patch("/:marketId/kuehler-units/:unitId", async (req: AuthedR
     }
     res.status(200).json({ unit: mapKuehlerUnitRow(updatedUnit) });
   } catch (err) {
-    const uniqueViolation = getPgUniqueViolation(err);
-    if (
-      uniqueViolation?.constraint === "market_kuehler_units_internal_id_active_unique" ||
-      uniqueViolation?.constraint === "market_kuehler_units_technical_ident_no_active_unique"
-    ) {
-      const label = uniqueViolation.constraint === "market_kuehler_units_internal_id_active_unique"
-        ? "internal_id"
-        : "Tech. Ident. No.";
-      res.status(409).json({ error: `Kühler konnte nicht aktualisiert werden: ${label} bereits vorhanden.` });
+    const conflict = await describeKuehlerUnitConflict(db, getPgConstraintName(getPgUniqueViolation(err)), conflictInput);
+    if (conflict) {
+      res.status(409).json({ error: conflict, code: "kuehler_unit_conflict" });
       return;
     }
     next(err);
