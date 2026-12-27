@@ -13,6 +13,7 @@ import * as persistence from '../src/lib/spezialfragen-persistence.js';
 import * as deepCopy from '../src/lib/fragebogen-deep-copy.js';
 import * as moduleLinks from '../src/lib/fragebogen-module-links.js';
 import * as moduleCatalog from '../src/lib/module-catalog-state.js';
+import * as mhdList from '../src/lib/mhd-list.js';
 import * as questionEditDecisions from '../src/lib/question-edit-decisions.js';
 import * as sessionSync from '../src/lib/spezialfragen-session-sync.js';
 import * as answerValidation from '../src/lib/visit-session-answer-validation.js';
@@ -94,7 +95,7 @@ export async function spezialfragenPeriodFixture(initialTime?: Date, withCampaig
     ...await replacementsFor('../src/routes/fragebogen.ts'),
     '../lib/kunde-access.js': { requireKundeAdminPermission: pass }, '../lib/spezialfragen-persistence.js': persistence,
     '../lib/fragebogen-deep-copy.js': deepCopy, '../lib/fragebogen-module-links.js': moduleLinks,
-    '../lib/module-catalog-state.js': moduleCatalog, '../lib/question-edit-decisions.js': questionEditDecisions,
+    '../lib/module-catalog-state.js': moduleCatalog, '../lib/question-edit-decisions.js': questionEditDecisions, '../lib/mhd-list.js': mhdList,
     '../lib/praemien-workspace.js': { modelDatabase }, './module-catalog-state.js': { createModuleCatalogStateRouter: () => express.Router() },
   }, Clock as typeof Date);
   const redMonat = await isolatedModule<typeof import('../src/lib/red-monat.js')>(new URL('../src/lib/red-monat.ts', import.meta.url), { './red-month-calendar.js': { getCachedRedMonthCalendarConfig: () => null } });
@@ -119,7 +120,7 @@ export async function spezialfragenPeriodFixture(initialTime?: Date, withCampaig
       '../lib/kunde-access.js': { requireKundeAdminPermission: pass },
       './campaign-extension.js': { createCampaignExtensionRouter: () => express.Router() },
       './campaign-visit-export-index.js': { createCampaignVisitExportIndexRouter: () => express.Router() },
-      '../lib/praemien-workspace.js': { modelDatabase },
+      '../lib/praemien-workspace.js': { modelDatabase }, '../lib/visit-session-answer-validation.js': answerValidation,
     }, Clock as typeof Date);
     app.use('/admin', campaigns.adminCampaignsRouter);
   }

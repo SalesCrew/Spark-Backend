@@ -1,4 +1,5 @@
 import { computeHiddenQuestionIds } from "./conditional-visibility.js";
+import { isMhdListComplete, isMhdListConfig, MHD_LIST_SUBTYPE, parseMhdListCells } from "./mhd-list.js";
 
 type AnswerStatus = "unanswered" | "answered" | "invalid" | "hidden_by_rule" | "skipped";
 
@@ -335,6 +336,14 @@ export function buildVisitAnswerValidationResult(
     }
     try {
       const parsed = JSON.parse(rawAnswer) as Record<string, string>;
+      if (subtype === MHD_LIST_SUBTYPE) {
+        const list = parseMhdListCells(config, parsed, parseDateCellValue);
+        if ("error" in list) {
+          return { ...empty, answerStatus: "invalid", isValid: false, validationError: list.error };
+        }
+        const raw = Object.fromEntries(list.cells.map((cell) => [`${cell.rowKey}: ${cell.columnKey}`, cell.cellValueDate ?? cell.cellValueText]));
+        return { ...empty, answerStatus: list.cells.length > 0 ? "answered" : "unanswered", valueJson: { raw }, matrixCells: list.cells };
+      }
       const entries = Object.entries(parsed);
       const matrixCells = entries.map(([cellKey, val], idx) => {
         const parsedKey = parseMatrixCellKey(String(cellKey));
@@ -443,7 +452,11 @@ export function computeMissingRequiredQuestions(input: {
     .filter((q) => {
       const answer = answersByQuestionId.get(q.id);
       if (!answer) return true;
-      if (q.questionType !== "photo") return answer.answerStatus !== "answered" || !answer.isValid;
+      if (q.questionType !== "photo") {
+        if (answer.answerStatus !== "answered" || !answer.isValid) return true;
+        const config = q.questionConfigSnapshot ?? {};
+        return q.questionType === "matrix" && isMhdListConfig(config) && !isMhdListComplete(config, answer.valueJson?.raw);
+      }
       const photos = photosByAnswerId.get(answer.id) ?? [];
       if (photos.length === 0) return true;
       const cfg = (q.questionConfigSnapshot ?? {}) as Record<string, unknown>;

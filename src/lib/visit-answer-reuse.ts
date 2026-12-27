@@ -2,6 +2,7 @@
 // This module must not import db.ts, auth, Supabase or background jobs.
 import { and, asc, desc, eq, gte, inArray, isNotNull, lt, lte, ne, sql } from "drizzle-orm";
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
+import { isMhdListConfig } from "./mhd-list.js";
 import { managedQuarterQuestionIds, modelDatabase } from "./praemien-workspace.js";
 import { calendarQuarterDateWindow, quarterPersistentQuestionIds, revalidateReusableAnswer } from "./praemien-answer-persistence.js";
 import {
@@ -328,6 +329,8 @@ export async function copyReusableAnswer(
   },
   reusableSource: ReusableSourceAnswer,
 ): Promise<boolean> {
+  // An MHD check records what is on the shelf that day, so earlier dates must not appear as checked again.
+  if (input.question.type === "matrix" && isMhdListConfig(input.question.config)) return false;
   const sourceAnswer = reusableSource.answer;
   const isQuarterReuse = reusableSource.reuseScope === "calendar-quarter";
   const quarterValidation = isQuarterReuse

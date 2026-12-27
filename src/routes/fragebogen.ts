@@ -57,6 +57,7 @@ import {
   questionScoring,
 } from "../lib/schema.js";
 import { filterFragebogenModuleLinksByActiveModuleIds } from "../lib/fragebogen-module-links.js";
+import { findMhdListConfigError, isMhdListConfig } from "../lib/mhd-list.js";
 import { readModuleCatalogState } from "../lib/module-catalog-state.js";
 import { modelDatabase } from "../lib/praemien-workspace.js";
 import { createModuleCatalogStateRouter } from "./module-catalog-state.js";
@@ -597,6 +598,10 @@ function validateQuestionDomain(question: UiQuestion) {
     const columns = parseArrayField(config.columns);
     if (rows.length === 0 || columns.length === 0) {
       throw new DomainValidationError("Matrix-Fragen benötigen mindestens eine Zeile und eine Spalte.");
+    }
+    const mhdListError = isMhdListConfig(config) ? findMhdListConfigError(rows, columns) : null;
+    if (mhdListError) {
+      throw new DomainValidationError(mhdListError);
     }
   }
 }
