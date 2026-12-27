@@ -56,7 +56,7 @@ async function stored(visitQuestionId: string) {
 }
 
 before(async () => {
-  f = await spezialfragenPeriodFixture(new Date("2026-12-17T08:00:00Z"), false, true);
+  f = await spezialfragenPeriodFixture(new Date("2026-12-17T08:00:00Z"), true, true);
   const module = (await saveModule(products).expect(201)).body.module;
   const form = (await as("gm-admin")("post", "/admin/fragebogen/mhd").send({ name: "Test MHD", status: "active", moduleIds: [module.id] }).expect(201)).body.fragebogen;
   campaignId = randomUUID();
@@ -128,6 +128,17 @@ test("impossible dates and foreign products are not accepted", async () => {
     assert.deepEqual([row.answerStatus, row.isValid, row.validationError, cells.length], ["invalid", false, message, 0]);
     assert.equal((await submit()).status, 409);
   }
+});
+
+test("the export receives the products and columns of an MHD list, other questions stay slim", async () => {
+  await save(visit.listQuestionId, complete);
+  await submit().expect(200);
+  const { body } = await as("gm-admin")("post", `/admin/campaigns/${campaignId}/market-visits/export-details`)
+    .send({ visits: [{ marketId: f.ids.market, sessionId: visit.sessionId }] }).expect(200);
+  const [list, , note] = body.markets[0].sections[0].questions;
+  assert.deepEqual(list.config, listConfig);
+  assert.equal(list.answer.matrixCells.length, 6);
+  assert.deepEqual(note.config, {});
 });
 
 test("the next visit in the same RED month starts with an empty list while other answers are still carried over", async () => {

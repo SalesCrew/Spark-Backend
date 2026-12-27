@@ -121,6 +121,9 @@ export async function spezialfragenPeriodFixture(initialTime?: Date, withCampaig
       './campaign-extension.js': { createCampaignExtensionRouter: () => express.Router() },
       './campaign-visit-export-index.js': { createCampaignVisitExportIndexRouter: () => express.Router() },
       '../lib/praemien-workspace.js': { modelDatabase }, '../lib/visit-session-answer-validation.js': answerValidation,
+      '../lib/mhd-list.js': await import('../src/lib/mhd-list.js'),
+      '../lib/campaign-visit-export.js': await import('../src/lib/campaign-visit-export.js'),
+      '../lib/conditional-visibility.js': await import('../src/lib/conditional-visibility.js'),
     }, Clock as typeof Date);
     app.use('/admin', campaigns.adminCampaignsRouter);
   }

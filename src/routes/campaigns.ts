@@ -17,6 +17,7 @@ import { db } from "../lib/db.js";
 import { findAssignmentConflicts, type CampaignAssignmentConflict } from "../lib/campaign-assignment-conflicts.js";
 import { createCampaignExtensionRouter } from "./campaign-extension.js";
 import { createCampaignVisitExportIndexRouter } from "./campaign-visit-export-index.js";
+import { MHD_LIST_SUBTYPE } from "../lib/mhd-list.js";
 import { modelDatabase } from "../lib/praemien-workspace.js";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { computeHiddenQuestionIds } from "../lib/conditional-visibility.js";
@@ -1386,8 +1387,16 @@ async function buildCampaignMarketVisitSummaries(
             // The FB export only needs the recorded answer values. Some historical
             // Flex snapshots contain very large option payloads in this JSON column;
             // replacing it with an empty object prevents hundreds of MB per batch.
+            // MHD lists keep the part that their own export sheet is built from.
             questionConfigSnapshot: options?.exportSlim
-              ? sql<Record<string, unknown>>`'{}'::jsonb`
+              ? sql<Record<string, unknown>>`case
+                  when ${visitSessionQuestions.questionConfigSnapshot} ->> 'matrixSubtype' = ${MHD_LIST_SUBTYPE} then jsonb_build_object(
+                    'matrixSubtype', ${visitSessionQuestions.questionConfigSnapshot} -> 'matrixSubtype',
+                    'rows', ${visitSessionQuestions.questionConfigSnapshot} -> 'rows',
+                    'columns', ${visitSessionQuestions.questionConfigSnapshot} -> 'columns'
+                  )
+                  else '{}'::jsonb
+                end`
               : visitSessionQuestions.questionConfigSnapshot,
             questionRulesSnapshot: visitSessionQuestions.questionRulesSnapshot,
             questionChainsSnapshot: options?.exportSlim
